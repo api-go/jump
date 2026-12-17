@@ -1,0 +1,10 @@
+listen: 127.0.0.1:222
+hostKeyPath: runtime/host
+targetKeyPath: runtime/target-login
+policyPath: policy.local.json
+auditPath: runtime/audit.jsonl
+adminListen: 127.0.0.1:8080
+adminUser: admin
+apiKeysPath: runtime/api-keys.json
+adminPasswordHash: ''
+uiPath: node_modules/@api-go/ui

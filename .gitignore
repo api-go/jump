@@ -1,0 +1,14 @@
+/jump
+/config.local.yaml
+/runtime/
+/policy.local.json
+/node_modules/
+/tests/__pycache__/
+/.log.meta.json
+*.accounts
+*.key
+*.pem
+*.crt
+*.jsonl
+/.env
+/.DS_Store

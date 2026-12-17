@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN" $lang="Cookie.language">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SSH 跳板</title>
+  <script>
+    const scheme = matchMedia('(prefers-color-scheme: dark)');
+    document.documentElement.dataset.bsTheme = scheme.matches ? 'dark' : 'light'
+  </script>
+  <script src="ui/ui.js" components="Nav,PageHeader,LeftPanel,Toolbar,List,PagedList,Modal,Toast"></script>
+  <script>
+    const en = Cookie.language === 'en'
+    const tr = (zh, english) => en ? english : zh
+    const messages = {
+      Current:'当前',Total:'共',Page:'页',Pages:'页',Next:'下一页',Previous:'上一页',Records:'条',
+      Selected:'已选','Clear Selection':'清除选择','Select page':'选择本页','Page settings':'分页设置',
+      'Per page':'每页条数','Go to page':'跳转到页','Go':'跳转','Current page selection':'本页选择',
+      Search:'搜索','Select item':'选择','No records':'暂无记录','No results':'无匹配记录',Loading:'加载中',Retry:'重试','Page size':'每页条数','More tools':'更多工具','Select all':'全选'}
+    SetTranslator(key => !en && Object.hasOwn(messages,key) ? messages[key] : key)
+    const applyScheme = () => Bootstrap.config({darkMode: LocalStorage.jumpMode === 'dark' ||
+      (!['light','dark'].includes(LocalStorage.jumpMode) && scheme.matches)})
+    scheme.addEventListener('change', applyScheme)
+    LocalStorage.__watch('jumpMode', applyScheme)
+    LocalStorage.jumpTheme ??= 'steady'
+    Bootstrap.config({bindTheme:[LocalStorage,'jumpTheme']})
+    applyScheme()
+    Cookie.__watch('language', () => location.reload())
+    const fixedCommand = 'curl -fsSL ' + new URL('register.sh', location.href).href + ' | sh'
+    const workspace = NewState({
+      source:ListDataSource.create({items:[]}), columns:[], action:null, groups:[], group:null,
+      admin:false, busy:true, filters:[], command:fixedCommand
+    })
+    State.brand = {icon:'terminal',label:tr('SSH 跳板','SSH Jump')}
+    State.nav = [
+      {type:'button',name:'nodes',icon:'hdd-network',label:tr('节点','Nodes')},
+      {type:'button',name:'operators',icon:'people',label:tr('人员','People')},
+      {type:'button',name:'audit',icon:'clock-history',label:tr('审计','Audit')},
+      {type:'button',name:'keys',icon:'key',label:tr('API 接入','API access')},
+      {type:'button',name:'accounts',icon:'person-gear',label:tr('账号','Accounts')},
+      {type:'fill'},
+      {type:'dropdown',icon:'sliders2',caret:false,keepVisible:true,name:tr('显示设置','Display settings'),items:[
+        {name:'jumpMode',label:tr('外观','Appearance'),bind:LocalStorage,fallback:'system',options:[
+          {value:'system',label:tr('跟随系统','System')},{value:'light',label:tr('浅色','Light')},{value:'dark',label:tr('深色','Dark')}]},
+        {name:'jumpTheme',label:tr('主题','Theme'),bind:LocalStorage,options:[
+          {value:'steady',label:tr('沉稳','Steady')},{value:'clean',label:tr('清爽','Clean')},
+          {value:'soft',label:tr('柔和','Soft')},{value:'cool',label:tr('冷调','Cool')}]},
+        {name:'language',label:tr('语言','Language'),bind:Cookie,fallback:'zh-CN',options:[
+          {value:'zh-CN',label:'简体中文'},{value:'en',label:'English'}]},
+        {name:'jumpDensity',label:tr('密度','Density'),bind:LocalStorage,fallback:'default',options:[
+          {value:'sm',label:tr('紧凑','Compact')},{value:'default',label:tr('默认','Default')},{value:'lg',label:tr('宽松','Large')}]}
+      ]}
+    ]
+    if (!['nodes','operators','audit','keys','accounts'].includes(Hash.jumpPage)) Hash.jumpPage='nodes'
+  </script>
+  <script src="admin.js" defer></script>
+</head>
+<body $class="LocalStorage.jumpDensity==='sm'?'ui-sm':LocalStorage.jumpDensity==='lg'?'ui-lg':''" class="d-flex flex-column vh-100 overflow-hidden">
+  <header class="border-bottom px-3 d-flex">
+    <Nav id="topNav" icons-on-small class="flex-fill" $.state.brand="State.brand" $.state.list="State.nav" .changebind="*" $.state.value="Hash.jumpPage" $onchange="Hash.jumpPage=event.detail">
+    </Nav>
+  </header>
+  <main class="d-flex flex-column flex-md-row flex-fill overflow-hidden">
+    <LeftPanel toggle-in="topNav" id="sidebar" $if="['nodes','operators'].includes(Hash.jumpPage)">
+      <div slot="content" class="d-flex flex-column overflow-hidden">
+        <Toolbar class="ui-link px-2">
+          <template slot="actions">
+            <button class="btn btn-link" $if="workspace.admin" $title="tr('新增组','New group')" $aria-label="tr('新增组','New group')" $disabled="workspace.busy" $onclick="editGroup()"><i class="bi bi-plus-lg"></i></button>
+            <button class="btn btn-link" $title="tr('编辑组','Edit group')" $aria-label="tr('编辑组','Edit group')" $disabled="workspace.busy||!workspace.group" $onclick="editGroup(workspace.group)"><i class="bi bi-pencil"></i></button>
+            <button class="btn btn-link" $if="workspace.admin" $title="tr('删除组','Delete group')" $aria-label="tr('删除组','Delete group')" $disabled="workspace.busy||!workspace.group" $onclick="removeGroup()"><i class="bi bi-trash"></i></button>
+          </template>
+        </Toolbar>
+        <List class="flex-fill" auto-select labelfield="label" iconfield="icon" $.state.list="workspace.groups" $.state.selectedItem="workspace.group ?? 0" $onitemclick="selectGroup(event.detail.item.name)"></List>
+      </div>
+    </LeftPanel>
+    <section class="d-flex flex-column flex-fill overflow-hidden">
+      <Toolbar class="ui-link px-3" $if="Hash.jumpPage==='nodes'">
+        <template slot="tools">
+          <strong $text="tr('节点','Nodes')"></strong>
+          <code class="text-truncate text-body user-select-all" $title="workspace.command" $text="workspace.command"></code>
+          <button class="btn btn-link" $disabled="workspace.busy||!workspace.command" $title="tr('复制注册命令','Copy registration command')" $aria-label="tr('复制注册命令','Copy registration command')" $onclick="copyCommand()"><i class="bi bi-copy"></i></button>
+        </template>
+      </Toolbar>
+      <div id="status" role="status" class="px-3"></div>
+      <form id="filters" hidden>
+        <Toolbar class="px-3 ui-link">
+          <template slot="tools">
+            <input name="user" class="form-control" $placeholder="tr('用户','User')" $aria-label="tr('用户','User')">
+            <input name="node" class="form-control" $placeholder="tr('节点','Node')" $aria-label="tr('节点','Node')">
+            <select class="form-select" name="event" $aria-label="tr('事件','Event')"></select>
+            <input data-toolbar-item name="from" type="datetime-local" class="form-control" $aria-label="tr('开始时间','From')">
+            <input data-toolbar-item name="until" type="datetime-local" class="form-control" $aria-label="tr('结束时间','Until')">
+          </template>
+          <template slot="actions">
+            <button class="btn btn-link" type="submit" $title="tr('筛选','Apply')" $aria-label="tr('筛选','Apply')"><i class="bi bi-funnel"></i></button>
+            <button class="btn btn-link" type="reset" $title="tr('重置','Reset')" $aria-label="tr('重置','Reset')"><i class="bi bi-arrow-counterclockwise"></i></button>
+          </template>
+        </Toolbar>
+      </form>
+      <PagedList id="records" class="flex-fill ui-link" height="100%" view="table" freeze-first searchable search-on-enter selectable
+        $.source="workspace.source" $.state.columns="workspace.columns" $.state.rowaction="workspace.action"
+        $.state.selectable="Hash.jumpPage!=='audit'" $onrowaction="openRecord(event.detail.item)" $onitemclick="openRecord(event.detail.item)">
+        <template slot="toolbar-actions">
+          <button class="btn btn-link" $title="tr('刷新','Refresh')" $aria-label="tr('刷新','Refresh')" $onclick="refresh()"><i class="bi bi-arrow-clockwise"></i></button>
+          <button class="btn btn-link" $if="['operators','keys'].includes(Hash.jumpPage)||(Hash.jumpPage==='accounts'&&workspace.admin)" $disabled="workspace.busy" $title="createLabel()" $aria-label="createLabel()" $onclick="edit()"><i class="bi bi-plus-lg"></i></button>
+        </template>
+        <template slot="selection-actions">
+          <button class="btn btn-link" $if="Hash.jumpPage!=='audit'" $disabled="workspace.busy||!records.state.selection.length" $title="tr('删除选中项','Delete selected')" $aria-label="tr('删除选中项','Delete selected')" $onclick="removeSelected([...records.state.selection])"><i class="bi bi-trash"></i></button>
+        </template>
+      </PagedList>
+    <section id="guide" class="overflow-auto px-3 py-2" hidden>
+      <PageHeader heading="AI 接入指引"></PageHeader>
+      <p>为每个应用创建独立密钥，保存到调用端的 JUMP_API_KEY 环境变量。密钥只显示一次。所有请求使用 Bearer 认证。</p>
+      <pre class="bg-body-tertiary p-3 rounded" id="examples"></pre>
+      <p>read 读取策略和在线节点，audit 查询近期审计。invite 可生成节点安装邀请。write 可替换全站访问策略，包括人员公钥与分组授权，请仅授予可信维护程序。</p>
+      <p>修改前读取策略并保存 ETag。只编辑响应中的 policy 对象，完整提交到 PUT api/policy，携带 If-Match 和 application/json。收到 412 时重新读取并合并。admin 权限可管理子账号及 API Key，请谨慎授予。</p>
+      <button id="copy-guide" class="btn btn-link">复制接入指引</button>
+    </section>
+    </section>
+  </main>
+  <Modal id="editor" max-width="720px" $onchange="if(event.detail===false)document.getElementById('fields').replaceChildren()">
+    <form slot="body" id="edit-form">
+      <div id="fields"></div>
+      <p class="text-danger" id="error" role="alert"></p>
+    </form>
+    <div slot="footer" class="ui-link">
+      <button class="btn btn-link" type="button" $onclick="editor.hide()" $text="tr('关闭','Close')"></button>
+      <button class="btn btn-link" form="edit-form" id="submit" type="submit" $text="tr('保存','Save')"></button>
+    </div>
+  </Modal>
+</body>
+</html>

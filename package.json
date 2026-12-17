@@ -1,0 +1,7 @@
+{
+  "name": "api-go-jump-admin",
+  "private": true,
+  "dependencies": {
+    "@api-go/ui": "https://codeload.github.com/api-go/ui/tar.gz/2145819eb450c09b928ffae722de626e67d6b2e6"
+  }
+}
