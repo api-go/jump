@@ -77,9 +77,17 @@ func (s *server) startAdmin(ctx context.Context) error {
 	mux.HandleFunc("GET /api/policy", s.getPolicy)
 	mux.HandleFunc("PUT /api/policy", s.putPolicy)
 	mux.HandleFunc("GET /api/audit", s.getAudit)
+	mux.HandleFunc("GET /api/media/{kind}/{id}", s.media)
+	for _, name := range []string{"asciinema-player.min.js", "asciinema-player.css"} {
+		mux.HandleFunc("GET /player/"+name, func(w http.ResponseWriter, r *http.Request) {
+			http.ServeFile(w, r, filepath.Join(filepath.Dir(filepath.Dir(filepath.Clean(cfg.UIPath))), "asciinema-player", "dist", "bundle", name))
+		})
+	}
 	mux.HandleFunc("GET /api/activity", s.history)
 	mux.HandleFunc("GET /api/keys", s.manageKeys)
 	mux.HandleFunc("POST /api/keys", s.manageKeys)
+	mux.HandleFunc("PUT /api/keys/{id}", s.manageKeys)
+	mux.HandleFunc("POST /api/keys/{id}/reveal", s.manageKeys)
 	mux.HandleFunc("DELETE /api/keys/{id}", s.manageKeys)
 	routes := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")

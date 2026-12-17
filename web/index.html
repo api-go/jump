@@ -83,25 +83,27 @@
       </Toolbar>
       <div id="status" role="status" class="px-3"></div>
       <form id="filters" hidden>
-        <Toolbar class="px-3 ui-link">
+        <Toolbar class="px-3 border-bottom ui-sm">
           <template slot="tools">
-            <input name="user" class="form-control" $placeholder="tr('用户','User')" $aria-label="tr('用户','User')">
-            <input name="node" class="form-control" $placeholder="tr('节点','Node')" $aria-label="tr('节点','Node')">
-            <select class="form-select" name="event" $aria-label="tr('事件','Event')"></select>
-            <input data-toolbar-item name="from" type="datetime-local" class="form-control" $aria-label="tr('开始时间','From')">
-            <input data-toolbar-item name="until" type="datetime-local" class="form-control" $aria-label="tr('结束时间','Until')">
-          </template>
-          <template slot="actions">
-            <button class="btn btn-link" type="submit" $title="tr('筛选','Apply')" $aria-label="tr('筛选','Apply')"><i class="bi bi-funnel"></i></button>
-            <button class="btn btn-link" type="reset" $title="tr('重置','Reset')" $aria-label="tr('重置','Reset')"><i class="bi bi-arrow-counterclockwise"></i></button>
+            <select name="category" class="form-select form-select-sm w-auto" $aria-label="tr('类别','Category')">
+              <option value="session" $text="tr('会话','Sessions')"></option>
+              <option value="management" $text="tr('管理日志','Management')"></option>
+              <option value="file" $text="tr('文件传输','File transfers')"></option>
+            </select>
+            <input name="search" type="search" size="16" class="form-control form-control-sm w-auto" $placeholder="tr('搜索','Search')" $aria-label="tr('搜索','Search')">
+            <input data-toolbar-item name="day" type="date" class="form-control form-control-sm w-auto" $aria-label="tr('日期','Date')">
+            <input data-toolbar-item name="user" list="audit-users" size="10" class="form-control form-control-sm w-auto" $placeholder="tr('用户','User')" $aria-label="tr('用户','User')">
+            <input data-toolbar-item name="node" list="audit-nodes" size="10" class="form-control form-control-sm w-auto" $placeholder="tr('节点','Node')" $aria-label="tr('节点','Node')">
           </template>
         </Toolbar>
+        <datalist id="audit-users"></datalist>
+        <datalist id="audit-nodes"></datalist>
       </form>
-      <PagedList id="records" class="flex-fill ui-link" height="100%" view="table" freeze-first searchable search-on-enter selectable
+      <PagedList id="records" class="flex-fill ui-link" height="100%" view="table" freeze-first $.state.searchable="Hash.jumpPage!=='audit'" search-on-enter selectable
         $.source="workspace.source" $.state.columns="workspace.columns" $.state.rowaction="workspace.action"
         $.state.selectable="Hash.jumpPage!=='audit'" $onrowaction="openRecord(event.detail.item)" $onitemclick="openRecord(event.detail.item)">
         <template slot="toolbar-actions">
-          <button class="btn btn-link" $title="tr('刷新','Refresh')" $aria-label="tr('刷新','Refresh')" $onclick="refresh()"><i class="bi bi-arrow-clockwise"></i></button>
+          <button class="btn btn-link" $if="Hash.jumpPage!=='audit'" $title="tr('刷新','Refresh')" $aria-label="tr('刷新','Refresh')" $onclick="refresh()"><i class="bi bi-arrow-clockwise"></i></button>
           <button class="btn btn-link" $if="['operators','keys'].includes(Hash.jumpPage)||(Hash.jumpPage==='accounts'&&workspace.admin)" $disabled="workspace.busy" $title="createLabel()" $aria-label="createLabel()" $onclick="edit()"><i class="bi bi-plus-lg"></i></button>
         </template>
         <template slot="selection-actions">
@@ -110,7 +112,7 @@
       </PagedList>
     <section id="guide" class="overflow-auto px-3 py-2" hidden>
       <PageHeader heading="AI 接入指引"></PageHeader>
-      <p>为每个应用创建独立密钥，保存到调用端的 JUMP_API_KEY 环境变量。密钥只显示一次。所有请求使用 Bearer 认证。</p>
+      <p>为每个应用创建独立密钥，保存到调用端的 JUMP_API_KEY 环境变量。可在密钥编辑窗口再次复制。所有请求使用 Bearer 认证。</p>
       <pre class="bg-body-tertiary p-3 rounded" id="examples"></pre>
       <p>read 读取策略和在线节点，audit 查询近期审计。invite 可生成节点安装邀请。write 可替换全站访问策略，包括人员公钥与分组授权，请仅授予可信维护程序。</p>
       <p>修改前读取策略并保存 ETag。只编辑响应中的 policy 对象，完整提交到 PUT api/policy，携带 If-Match 和 application/json。收到 412 时重新读取并合并。admin 权限可管理子账号及 API Key，请谨慎授予。</p>
@@ -118,7 +120,7 @@
     </section>
     </section>
   </main>
-  <Modal id="editor" max-width="720px" $onchange="if(event.detail===false)document.getElementById('fields').replaceChildren()">
+  <Modal id="editor" max-width="720px" $onchange="if(event.detail===false)clearEditor()">
     <form slot="body" id="edit-form">
       <div id="fields"></div>
       <p class="text-danger" id="error" role="alert"></p>
@@ -126,6 +128,20 @@
     <div slot="footer" class="ui-link">
       <button class="btn btn-link" type="button" $onclick="editor.hide()" $text="tr('关闭','Close')"></button>
       <button class="btn btn-link" form="edit-form" id="submit" type="submit" $text="tr('保存','Save')"></button>
+    </div>
+  </Modal>
+  <Modal id="sessionDialog" width="80vw" max-width="80vw" body-height="calc(80dvh - 2.75rem)" body-class="p-3 overflow-hidden" $onchange="if(event.detail===false)clearSession()">
+    <div slot="body" class="h-100 d-flex flex-column">
+      <div id="sessionList" class="overflow-auto flex-grow-1"></div>
+      <section id="mediaPanel" class="h-75 flex-shrink-0 pt-2" hidden>
+        <div class="d-flex flex-column h-100">
+          <div class="d-flex align-items-center border-top py-1">
+            <strong id="mediaTitle" class="text-truncate me-auto"></strong>
+            <button class="btn btn-link bi bi-chevron-up" $title="tr('收起','Collapse')" $aria-label="tr('收起','Collapse')" $onclick="closeMedia()"></button>
+          </div>
+          <div id="mediaBody" class="overflow-auto flex-grow-1"></div>
+        </div>
+      </section>
     </div>
   </Modal>
 </body>

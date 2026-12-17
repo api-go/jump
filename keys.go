@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/api-go/cast"
 	"github.com/api-go/file"
+	"github.com/api-go/safe"
 )
 
 type keyInfo struct {
@@ -20,6 +22,7 @@ type keyInfo struct {
 	Name    string
 	Scopes  []string
 	Expires int64
+	Sealed  string
 }
 type keyStore map[string]keyInfo
 
@@ -54,7 +57,9 @@ func (s *server) authorizeAPI(req *http.Request) bool {
 	case "POST /api/operators", "POST /api/groups", "PUT /api/groups", "DELETE /api/groups", "PUT /api/policy":
 		scope = "write"
 	default:
-		if req.URL.Path == "/api/keys" || req.URL.Path == "/api/accounts" || strings.HasPrefix(req.URL.Path, "/api/keys/") || strings.HasPrefix(req.URL.Path, "/api/accounts/") {
+		if req.Method == "GET" && strings.HasPrefix(req.URL.Path, "/api/media/") {
+			scope = "audit"
+		} else if req.URL.Path == "/api/keys" || req.URL.Path == "/api/accounts" || strings.HasPrefix(req.URL.Path, "/api/keys/") || strings.HasPrefix(req.URL.Path, "/api/accounts/") {
 			scope = "admin"
 		} else if (req.Method == "DELETE" || req.Method == "PUT") && strings.HasPrefix(req.URL.Path, "/api/temporary/") {
 			scope = "write"
@@ -90,9 +95,9 @@ func (s *server) manageKeys(w http.ResponseWriter, req *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	if req.Method == "GET" {
-		list := make([]keyInfo, 0, len(keys))
+		list := make([]map[string]any, 0, len(keys))
 		for _, info := range keys {
-			list = append(list, info)
+			list = append(list, map[string]any{"id": info.ID, "name": info.Name, "scopes": info.Scopes, "expires": info.Expires, "recoverable": info.Sealed != ""})
 		}
 		payload, _ := cast.ToJSONBytes(list)
 		w.Write(payload)
@@ -102,46 +107,81 @@ func (s *server) manageKeys(w http.ResponseWriter, req *http.Request) {
 		http.Error(w, "request header required", 400)
 		return
 	}
-	var id, token string
-	if req.Method == "POST" {
+	id := req.PathValue("id")
+	var digest, token string
+	var info keyInfo
+	if id != "" {
+		for key, existing := range keys {
+			if existing.ID == id {
+				digest, info = key, existing
+				break
+			}
+		}
+		if digest == "" {
+			http.NotFound(w, req)
+			return
+		}
+	}
+	if req.Method == "POST" && id != "" {
+		if info.Sealed == "" {
+			http.Error(w, "legacy key has no recoverable copy", 409)
+			return
+		}
+		encrypted, err := hex.DecodeString(info.Sealed)
+		if err != nil {
+			http.Error(w, "key unavailable", 500)
+			return
+		}
+		plain, err := confAES.DecryptBytes(encrypted)
+		defer safe.ZeroMemory(plain)
+		if err != nil || fmt.Sprintf("%x", sha256.Sum256(plain)) != digest {
+			http.Error(w, "key unavailable", 500)
+			return
+		}
+		s.audit.Info("API key revealed", "administrator", req.Header.Get("X-Jump-Actor"), "keyID", id)
+		sendJSON(w, map[string]string{"token": string(plain)})
+		return
+	}
+	if req.Method == "DELETE" {
+		delete(keys, digest)
+	} else {
 		body, err := io.ReadAll(http.MaxBytesReader(w, req.Body, 4096))
-		var info keyInfo
-
-		if err != nil || cast.UnmarshalJSON(body, &info) != nil || strings.TrimSpace(info.Name) == "" || len(info.Name) > 100 || len(info.Scopes) == 0 {
+		var input struct {
+			Name   string
+			Scopes []string
+		}
+		input.Name = info.Name
+		if err != nil || cast.UnmarshalJSON(body, &input) != nil || strings.TrimSpace(input.Name) == "" || len(input.Name) > 100 || len(input.Scopes) == 0 {
 			http.Error(w, "invalid name or scopes", 400)
 			return
 		}
-		for _, scope := range info.Scopes {
+		for _, scope := range input.Scopes {
 			if !slices.Contains([]string{"read", "audit", "write", "invite", "admin"}, scope) {
 				http.Error(w, "invalid scope", 400)
 				return
 			}
 		}
-		info.Expires = 0
-		token = "jump_" + rand.Text()
-		digest := fmt.Sprintf("%x", sha256.Sum256([]byte(token)))
-		id = newID()
-		info.ID = id
-		keys[digest] = info
-	} else {
-		for digest, info := range keys {
-			if info.ID == req.PathValue("id") {
-				id = info.ID
-				delete(keys, digest)
-				break
-			}
-		}
+		info.Name, info.Scopes = input.Name, input.Scopes
 		if id == "" {
-			http.NotFound(w, req)
-			return
+			token = "jump_" + rand.Text()
+			encrypted, err := confAES.EncryptAndEraseAutoIV([]byte(token))
+			if err != nil {
+				http.Error(w, "could not protect key", 500)
+				return
+			}
+			info.Sealed = hex.EncodeToString(encrypted)
+			digest = fmt.Sprintf("%x", sha256.Sum256([]byte(token)))
+			id = newID()
+			info.ID = id
 		}
+		keys[digest] = info
 	}
 	data, err := cast.ToJSONBytes(keys)
 	if err != nil || persistPolicy(cfg.APIKeysPath, data) != nil {
 		http.Error(w, "key write failed", 500)
 		return
 	}
-	s.audit.Info("API key changed", "administrator", req.Header.Get("X-Jump-Actor"), "method", req.Method, "keyID", id)
+	s.audit.Info("API key changed", "administrator", req.Header.Get("X-Jump-Actor"), "method", req.Method, "keyID", id, "name", info.Name, "scopes", info.Scopes)
 	response, _ := cast.ToJSONBytes(map[string]string{"id": id, "token": token})
 	w.Write(response)
 }

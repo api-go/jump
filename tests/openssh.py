@@ -190,6 +190,33 @@ def integration(directory):
             stdout=subprocess.PIPE, check=True, timeout=5,
         )
         assert b"interactive-fixture" in terminal.stdout
+        if Path("/bin/bash").exists():
+            import select
+            tty = subprocess.Popen(ssh("ssh", "operator", "-tt", destination),
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   env=dict(os.environ, TERM="xterm"))
+            processes.append(tty)
+            def enter(data):
+                tty.stdin.write(data+b"\r")
+                tty.stdin.flush()
+                output=b""
+                while not output.endswith(b"jump-test> ") and not output.endswith(b"jump-test> \x1b[?2004h"):
+                    assert select.select([tty.stdout],[],[],5)[0],output[-100:]
+                    chunk=os.read(tty.stdout.fileno(),4096)
+                    assert chunk
+                    output+=chunk
+                return output
+            enter(b"exec env HISTFILE=/dev/null PS1='jump-test> ' /bin/bash --noprofile --norc -i")
+            assert b"edited" in enter(b"echo editeX\x7fd")
+            assert b"pasted" in enter(b"echo pasted")
+            assert b"pasted" in enter(b"\x1b[A")
+            assert b"cursor" in enter(b"echo cursr\x1b[Do")
+            tty.communicate(b"exit\r",timeout=5)
+            def interactive_logged():
+                entries=[json.loads(line) for line in (directory/"audit.jsonl").read_text().splitlines()]
+                submitted=[e.get("command") for e in entries if e["msg"]=="terminal line submitted"]
+                return "echo edited" in submitted and submitted.count("echo pasted")==2 and "echo cursor" in submitted
+            until(interactive_logged)
         assert subprocess.run(ssh("ssh", "denied", destination, "true"), timeout=5).returncode == 255
         (directory / "input").write_bytes(b"fixture")
         remote_file = f"{destination}:{directory}/uploaded"
@@ -209,6 +236,8 @@ def integration(directory):
             group = lookup("groups","example-access")
             assert state["online"] == {example: True}
             revision = current.headers["ETag"]
+        assert not (directory/"audit.jsonl.media").exists()
+        policy["groups"][group]["replay"] = True
         policy["groups"][group]["operators"] = [bob]
         policy["groups"][group]["name"] = "renamed"
         policy["nodes"][example]["name"] = "new-host"
@@ -226,6 +255,18 @@ def integration(directory):
         assert subprocess.check_output(ssh("ssh","denied","new-host@127.0.0.1","printf ok"),timeout=5)==b"ok"
         assert subprocess.run(ssh("ssh", "operator", destination, "true"), timeout=5).returncode == 255
         assert subprocess.run(ssh("ssh", "denied", "new-host@127.0.0.1", "true"), timeout=5).returncode == 0
+        assert b"replay-fixture" in subprocess.check_output(
+            ssh("ssh","denied","-tt","new-host@127.0.0.1","printf replay-fixture"),timeout=5)
+        def recordings():
+            return [e for e in map(json.loads,(directory/"audit.jsonl").read_text().splitlines())
+                    if e["msg"]=="terminal replay saved"]
+        until(recordings)
+        replay=recordings()[0]["replayID"]
+        with admin("/api/media/cast/"+replay) as result:
+            cast=list(map(json.loads,result.read().splitlines()))
+            assert cast[0]["version"]==2 and all(event[1] in ["o","r"] for event in cast[1:])
+            assert "replay-fixture" in "".join(event[2] for event in cast[1:])
+        assert b"replay-fixture" not in (directory/"audit.jsonl.media"/(replay+".cast")).read_bytes()
         with admin("/api/invitations/enrolled", method="POST", headers={"X-Jump-Request": "enroll"}) as invite:
             token = invite.read().decode().strip()
         with enroll(token, "invited") as registered:
@@ -327,6 +368,39 @@ def integration(directory):
         body = json.dumps({"name": "fixture", "scopes": ["read"]}).encode()
         with admin("/api/keys", method="POST", headers=headers, data=body) as response:
             issued = json.load(response)
+        key_path="/api/keys/"+issued["id"]
+        assert issued["token"] not in (directory / "keys.json").read_text()
+        with admin("/api/keys") as response:
+            listing=json.load(response)[0]
+            assert listing["recoverable"] and "token" not in listing and "sealed" not in listing
+        with admin(key_path,method="PUT",headers=headers,data=json.dumps({"name":"Updated","scopes":["audit"]}).encode()):
+            pass
+        with admin(key_path+"/reveal",method="POST",headers=headers) as response:
+            assert json.load(response)["token"]==issued["token"]
+        for route,expected in [("policy",403),("audit?page=1",200)]:
+            req=urllib.request.Request(f"http://127.0.0.1:{admin_port}/api/"+route,
+                headers={"Authorization":"Bearer "+issued["token"]})
+            try:
+                with urllib.request.urlopen(req,timeout=5) as response:
+                    assert response.status==expected
+            except urllib.error.HTTPError as error:
+                assert error.code==expected
+        assert issued["token"] not in (directory / "audit.jsonl").read_text()
+        with admin("/api/audit?page=1&category=session&search=printf%20fixture") as response:
+            result=json.load(response)
+            assert result["total"]==1
+            opened=json.loads(result["lines"][0])
+            assert opened["msg"]=="session opened"
+            connection=opened["connection"]
+            assert result["sessions"][connection]["commands"]==1
+        with admin("/api/audit?page=1&connection="+connection) as response:
+            entries=[json.loads(line) for line in json.load(response)["lines"]]
+            assert entries[0]["msg"]=="session opened" and entries[-1]["msg"]=="session closed"
+            assert any(e.get("command")=="printf fixture" for e in entries)
+        for category,message in [("file","file transfer"),("management","API key revealed")]:
+            with admin("/api/audit?page=1&category="+category) as response:
+                events=json.load(response)["events"]
+                assert message in events and "session opened" not in events
         with admin("/api/keys/" + issued["id"], method="DELETE", headers=headers):
             pass
         with admin("/api/keys") as response:
@@ -380,6 +454,7 @@ def integration(directory):
         assert not call(user,"policy")["online"]
         for path in ["keys","accounts","audit","register-command?groupId="+maintenance]:
             call(user,path,status=403)
+        call(user,"media/cast/"+replay,status=403)
         call(user,"groups","POST",{"name":"forbidden"},403)
         call(user,"groups?id="+group_id,"PUT",{"name":"Support","nodes":[example]},403)
         person=call(user,"operators","POST",{"name":"Test","groups":[group_id]})["id"]

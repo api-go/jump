@@ -22,6 +22,17 @@ type activity struct {
 	Used      string
 }
 
+func auditCategory(message string) string {
+	switch message {
+	case "file open failed", "file transfer", "file audit interrupted":
+		return "file"
+	case "terminal program started", "terminal replay saved", "terminal replay failed", "editor diff saved", "editor diff unavailable", "access rejected", "session rejected", "target connection failed", "session opened", "session exit", "session closed", "command requested", "terminal line submitted", "terminal input could not be reconstructed":
+		return "session"
+	default:
+		return "management"
+	}
+}
+
 func (s *server) history(w http.ResponseWriter, r *http.Request) {
 	f, err := file.Open(s.config.Load().AuditPath)
 	if err != nil {
@@ -58,7 +69,20 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) {
 		offset int64
 		length int
 	}
+	category, connection := q.Get("category"), q.Get("connection")
+	grouped := category == "session" && connection == ""
+	type login struct {
+		first   position
+		count   int
+		unknown int
+		matched bool
+	}
+	logins := map[string]*login{}
+	users, aliases := map[string]bool{}, map[string]bool{}
+	search := strings.ToLower(q.Get("search"))
+	var media []map[string]any
 	var records []position
+	var loginKeys []string
 	var offset int64
 	scan := bufio.NewScanner(f)
 	scan.Buffer(make([]byte, 65536), 16<<20)
@@ -68,7 +92,7 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil {
 			return
 		}
-		var event struct{ Time, Msg, Operator, Administrator, KeyID, NodeID, OperatorID, Node, Source string }
+		var event struct{ Time, Msg, Operator, Administrator, KeyID, NodeID, OperatorID, Node, Source, Connection, Command string }
 		if cast.UnmarshalJSON(scan.Bytes(), &event) != nil {
 			continue
 		}
@@ -110,6 +134,22 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) {
 			nodes[event.Node] = node
 			continue
 		}
+		if connection != "" && event.Connection != connection {
+			continue
+		}
+		if connection != "" && (event.Msg == "terminal program started" || event.Msg == "terminal replay saved" || event.Msg == "editor diff saved") {
+			var info map[string]any
+			if cast.UnmarshalJSON(scan.Bytes(), &info) == nil {
+				media = append(media, info)
+			}
+		}
+		if category != "" && auditCategory(event.Msg) != category {
+			continue
+		}
+		timestamp, err := time.Parse(time.RFC3339Nano, event.Time)
+		if err != nil || timestamp.UnixMilli() < from || until > 0 && timestamp.UnixMilli() >= until {
+			continue
+		}
 		events[event.Msg] = true
 		user := event.Operator
 		if user == "" {
@@ -118,15 +158,39 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) {
 		if user == "" {
 			user = event.KeyID
 		}
+		if user != "" {
+			users[user] = true
+		}
+		if event.Node != "" {
+			aliases[event.Node] = true
+		}
 		if q.Get("user") != "" && user != q.Get("user") && event.OperatorID != q.Get("user") || q.Get("node") != "" && event.Node != q.Get("node") && event.NodeID != q.Get("node") || q.Get("event") != "" && event.Msg != q.Get("event") {
 			continue
 		}
-		timestamp, err := time.Parse(time.RFC3339Nano, event.Time)
-		if err != nil || timestamp.UnixMilli() < from || until > 0 && timestamp.UnixMilli() >= until {
+		matches := search == "" || strings.Contains(strings.ToLower(scan.Text()), search)
+		if grouped && event.Connection != "" {
+			key := event.Connection
+			item := logins[key]
+			if item == nil {
+				item = &login{first: line}
+				logins[key] = item
+			}
+			if event.Command != "" {
+				item.count++
+			}
+			if event.Msg == "terminal input could not be reconstructed" {
+				item.unknown++
+			}
+			if !matches || item.matched {
+				continue
+			}
+			item.matched = true
+			line = item.first
+		} else if !matches {
 			continue
 		}
-		if search := q.Get("search"); search != "" && !strings.Contains(strings.ToLower(scan.Text()), strings.ToLower(search)) {
-			continue
+		if grouped {
+			loginKeys = append(loginKeys, event.Connection)
 		}
 		records = append(records, line)
 	}
@@ -143,8 +207,19 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) {
 	end := len(records) - min(page-1, len(records)/size+1)*size
 	end = max(0, end)
 	result := make([]string, 0, size)
-	for index := end - 1; index >= max(0, end-size); index-- {
+	summaries := map[string]any{}
+	for i := end - 1; i >= max(0, end-size); i-- {
+		index := i
+		if connection != "" {
+			index = len(records) - 1 - i
+		}
 		entry := records[index]
+		if grouped {
+			key := loginKeys[index]
+			if item := logins[key]; item != nil {
+				summaries[key] = map[string]any{"commands": item.count, "unresolved": item.unknown}
+			}
+		}
 		data := make([]byte, entry.length)
 		if _, err := io.ReadFull(io.NewSectionReader(f, entry.offset, int64(entry.length)), data); err != nil {
 			http.Error(w, "audit changed during read", 500)
@@ -152,6 +227,7 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) {
 		}
 		result = append(result, string(data))
 	}
-	payload, _ := cast.ToJSONBytes(map[string]any{"events": slices.Sorted(maps.Keys(events)), "total": len(records), "lines": result})
+
+	payload, _ := cast.ToJSONBytes(map[string]any{"media": media, "sessions": summaries, "users": slices.Sorted(maps.Keys(users)), "nodes": slices.Sorted(maps.Keys(aliases)), "events": slices.Sorted(maps.Keys(events)), "total": len(records), "lines": result})
 	w.Write(payload)
 }

@@ -1,97 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"encoding/binary"
 	"log/slog"
 	"sync"
-	"sync/atomic"
-	"unicode/utf8"
 )
-
-// shellAudit records plain lines submitted through a terminal. A line with
-// cursor movement or history navigation cannot be reconstructed from input alone.
-type shellAudit struct {
-	mu        sync.Mutex
-	echoed    []byte
-	submitted []byte
-	active    atomic.Bool
-	log       *slog.Logger
-	line      []byte
-	ambiguous bool
-}
-
-func newShellAudit(log *slog.Logger) *shellAudit { return &shellAudit{log: log} }
-
-func (a *shellAudit) observe(data []byte) {
-	if !a.active.Load() {
-		return
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	for _, value := range data {
-		switch value {
-		case '\r', '\n':
-			if a.ambiguous {
-				a.log.Info("terminal input could not be reconstructed")
-			} else if len(a.line) > 0 && utf8.Valid(a.line) {
-				a.submitted = append(a.submitted[:0], a.line...)
-				a.matchEcho()
-			}
-			a.line = a.line[:0]
-			a.ambiguous = false
-		case 3, 21:
-			a.line = a.line[:0]
-			a.ambiguous = false
-		case 8, 127:
-			if len(a.line) > 0 {
-				_, size := utf8.DecodeLastRune(a.line)
-				a.line = a.line[:len(a.line)-size]
-			}
-		default:
-			if value < 32 || len(a.line) >= 8192 {
-				a.ambiguous = true
-			}
-			if !a.ambiguous {
-				a.line = append(a.line, value)
-			}
-		}
-	}
-}
-
-// Only a line echoed by the remote terminal is eligible for command audit.
-// Input with echo disabled, such as a password prompt, stays out of the log.
-func (a *shellAudit) output(data []byte) {
-	if !a.active.Load() {
-		return
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.echoed = append(a.echoed, data...)
-	if len(a.echoed) > 16384 {
-		a.echoed = append(a.echoed[:0], a.echoed[len(a.echoed)-16384:]...)
-	}
-	a.matchEcho()
-}
-
-func (a *shellAudit) matchEcho() {
-	if len(a.submitted) == 0 {
-		return
-	}
-	index := bytes.LastIndex(a.echoed, a.submitted)
-	end := index + len(a.submitted)
-	if index < 0 {
-		return
-	}
-	suffix := bytes.TrimPrefix(a.echoed[end:], []byte("\x1b[?2004l"))
-	if len(suffix) == 0 || (suffix[0] != '\r' && suffix[0] != '\n') {
-		return
-	}
-	a.log.Info("terminal line submitted", "command", string(a.submitted))
-	clear(a.submitted)
-	a.submitted = a.submitted[:0]
-	a.echoed = a.echoed[:0]
-}
 
 const (
 	sftpOpen   = 3

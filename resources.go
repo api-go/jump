@@ -11,7 +11,7 @@ import (
 func (s *server) resources(w http.ResponseWriter, r *http.Request) {
 	var input struct {
 		Name                                 string
-		AllowTemporary                       bool
+		AllowTemporary, Replay               bool
 		Nodes, Operators, PublicKeys, Groups []string
 	}
 	if r.Method != "GET" {
@@ -62,7 +62,7 @@ func (s *server) resources(w http.ResponseWriter, r *http.Request) {
 	} else if r.Method == "DELETE" {
 		delete(next.Groups, key)
 	} else {
-		next.Groups[key] = groupConfig{Name: input.Name, AllowTemporary: input.AllowTemporary, Nodes: input.Nodes, Operators: input.Operators}
+		next.Groups[key] = groupConfig{Name: input.Name, AllowTemporary: input.AllowTemporary, Replay: input.Replay, Nodes: input.Nodes, Operators: input.Operators}
 	}
 	if s.applyPolicy(w, r, next) {
 		sendJSON(w, map[string]string{"id": key})

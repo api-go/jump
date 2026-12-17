@@ -46,25 +46,36 @@ func (s *server) session(connection *ssh.ServerConn, pending ssh.NewChannel) {
 	var files atomic.Bool
 	outgoing := newSFTPAudit(audit)
 	shell := newShellAudit(audit)
+	if dir, ok := s.recording(alias, connection.Permissions.Extensions["identity"]); ok {
+		shell.dir = dir
+		shell.client = client
+	}
 	ready := make(chan struct{})
 	markReady := sync.OnceFunc(func() { close(ready) })
 	go func() {
 		defer target.CloseWrite()
 		defer target.Close()
 		defer markReady()
-		started := false
+		started, pty := false, false
 		for req := range callerRequests {
 			supported := false
 			switch req.Type {
-			case "pty-req", "window-change", "signal":
+			case "pty-req", "window-change":
+				shell.resize(req.Type, req.Payload)
+				supported = true
+			case "signal":
 				supported = true
 			case "shell":
-				supported = !started && len(req.Payload) == 0
+				supported = !started && len(req.Payload) == 0 && shell.start()
 			case "exec":
 				var payload struct{ Command string }
 				supported = !started && ssh.Unmarshal(req.Payload, &payload) == nil
 				if supported {
-					audit.Info("command requested", "command", payload.Command, "input", "exec")
+					id := newID()
+					audit.Info("command requested", "command", payload.Command, "input", "exec", "commandID", id)
+					if pty && shell.dir != "" {
+						shell.startProgram(payload.Command, id)
+					}
 				}
 			case "subsystem":
 				var payload struct{ Name string }
@@ -77,12 +88,14 @@ func (s *server) session(connection *ssh.ServerConn, pending ssh.NewChannel) {
 				}
 				accepted, err = target.SendRequest(req.Type, req.WantReply, req.Payload)
 				accepted = err == nil && (!req.WantReply || accepted)
+				if req.Type == "pty-req" && accepted {
+					pty = true
+				}
 				if req.Type == "subsystem" && !accepted {
 					files.Store(false)
 				}
 				if accepted && (req.Type == "shell" || req.Type == "exec" || req.Type == "subsystem") {
 					started = true
-					shell.active.Store(req.Type == "shell")
 					markReady()
 				}
 			}
@@ -133,6 +146,7 @@ func (s *server) session(connection *ssh.ServerConn, pending ssh.NewChannel) {
 	go func() { defer outputs.Done(); io.Copy(caller.Stderr(), target.Stderr()) }()
 	outputs.Wait()
 	<-requestsDone
+	shell.finish()
 	outgoing.finish()
 }
 

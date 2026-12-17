@@ -4,7 +4,21 @@
 
 ## 运行
 
-需要 Go 1.25 或更新版本。启用后台时还需要 Node.js 和 npm 安装锁定版本的 `@api-go/ui`。
+需要 Go 1.26+、cgo、C 编译器、pkg-config 和 libghostty-vt。交互式 Shell 使用 [terminalparser](https://github.com/LeeEirc/terminalparser/tree/d7ea2731c61e) 维护终端画面。固定和临时节点的反向连接、无 PTY 的 SSH exec 和 SCP 不创建虚拟终端。关闭滚动历史，按窗口尺寸分配，最大 512×200。备用屏幕期间跳过输入审计。启用组回放时仍保留可见的终端输出。
+
+以下为 Linux amd64 的构建依赖示例。其他平台请按上游说明准备匹配的原生库。默认静态链接 Ghostty，运行及节点注册无需安装此库。
+
+```sh
+vt=$(mktemp -d)
+curl -fL 'https://github.com/LeeEirc/terminalparser/releases/download/libghostty-vt/d4ac93a03/libghostty-vt-d4ac93a03-linux-amd64.tar.gz' -o "$vt/vt.tgz"
+echo "1c01fb5c5b562812a7a4a0908fe0243da700035feea2a72702062a8e96c38c72  $vt/vt.tgz" | sha256sum -c - || exit 1
+tar -xzf "$vt/vt.tgz" -C "$vt"
+sed -i "s|^prefix=.*|prefix=$vt|" "$vt"/share/pkgconfig/*.pc
+export PKG_CONFIG_PATH="$vt/share/pkgconfig"
+export CGO_ENABLED=1
+```
+
+启用后台时还需要 Node.js 和 npm 安装锁定版本的 `@api-go/ui`。
 
 ```sh
 npm ci --ignore-scripts
@@ -81,9 +95,23 @@ scp -P 222 example@jump.example.net:example.txt ./downloaded.txt
 
 部署时配置 `auditPath` 以保留 JSON Lines 审计，后台可查看近期记录。事件包含策略变更、节点状态、操作员身份与公钥指纹、目标连接、非交互命令及收到的退出状态。文件事件记录现代 OpenSSH `scp` 使用的 SFTP 打开路径、读写字节和关闭结果。
 
-交互终端记录经远端终端回显确认的普通提交行，作为操作员输入证据。需要终端重绘的行编辑、历史命令、全屏程序和脚本内部执行超出这种采集方式的覆盖范围。首版采用公钥认证、现代 OpenSSH 默认 SCP 协议方式。后台管理账号与 SSH 运维人员分开授权。
+会话按 SSH 连接聚合。命令数按所选日期内的 SSH exec 请求和经回显核对的终端提交行统计，一行管道或脚本调用计一次。支持常见的退格、光标编辑、单行粘贴、部分补全和本次会话中有回显佐证的历史选择。未确认的输入单列次数，不记录其原文，密码等关闭回显的输入也可能触发提示。详情按连接展示跨日时间线。
+
+跳板观察到的输入不能证明目标实际执行了哪些程序。全屏程序、复杂重绘、其他解释器、脚本内部行为及被修改的终端回显可能导致遗漏或误判。命令行明文参数可能包含敏感信息，请限制审计读取权限。首版采用公钥认证、现代 OpenSSH 默认 SCP 协议方式。后台管理账号与 SSH 运维人员分开授权。
 
 本仓库示例使用虚构的站点和节点。实际配置、密钥和日志应放在仓库外部或本地忽略路径。
+
+## 可选终端回放与文件差异
+
+在组编辑窗口打开「终端回放」，或通过组 API 设置 `replay: true`。默认关闭，按会话开始时的组关系判断。人员和节点在同一个开启回放的组内即录制，临时节点沿用注册组。多个组匹配时开启优先。关闭后只影响新会话，已有资料保留。
+
+记录交互式 Shell 及带 PTY 的 SSH 程序输出和尺寸变化，不录制原始输入、SFTP 文件内容或无 PTY 的 exec 输出。屏幕回显的命令、编辑器内容和程序输出可能包含敏感信息。会话结束后从「审计 → 会话」打开详情，点击命令旁的差异或播放图标在下方展开，再次点击收起。命令数旁的播放图标可查看完整录像。播放器使用 npm 的 asciinema-player，需保留与 @api-go/ui 同级的 node_modules/asciinema-player 目录。
+
+直接使用 vi 或 vim 编辑单个绝对路径或 ~/ 路径时，跳板在启动前及退出备用屏幕后用当前目标账号的 SFTP 通道读取文件。只处理普通 UTF-8 文本，不超过 128 KiB 和 4096 个换行，不提权，不执行参数中的 shell 语法。相对路径、复杂参数、无读取权限、目标不支持 SFTP、二进制文件或快照超时（每次 1.5 秒）等情况通过回放核查。差异仅反映两个快照间的变化，可能包含其他进程所做的修改，编辑器内另开文件和另存为也不保证可追踪。
+
+资料位于 auditPath 加后缀 .media 的目录，文件权限 0600，分块 gzip 压缩后由 confAES 加密。回放单通道上限为 64 MiB 未压缩事件，达到上限后标记部分回放。未自动清理历史资料，请管理磁盘容量、访问权限与留存周期。生产环境必须保护独立 AES 密钥。
+
+带 audit 权限的调用方可查询 GET api/audit?page=1&connection={连接标识} 返回的 media，再通过 GET api/media/cast/{replayID} 读取 Asciicast v2 或 GET api/media/diff/{diffID} 读取 unified diff。访问会记入管理日志。media 中的 terminal program started 通过 commandID 关联命令，replayID 关联已保存录像，offset 为起播秒数。旧记录缺少定位信息时从头播放。
 
 ## 复制命令安装节点
 
@@ -102,28 +130,30 @@ scp -P 222 example@jump.example.net:example.txt ./downloaded.txt
 
 ## 密钥和部署目录
 
-单实例可将配置放在 config/，SSH 服务端和目标登录私钥放在 secrets/，策略与 API Key 摘要放在 data/，审计放在 logs/。将这些目录放在源码仓库外。配置项分别为 hostKeyPath、targetKeyPath、policyPath、apiKeysPath 和 auditPath。
+单实例可将配置放在 config/，SSH 服务端和目标登录私钥放在 secrets/，策略与 API Key 加密文件放在 data/，审计放在 logs/。将这些目录放在源码仓库外。配置项分别为 hostKeyPath、targetKeyPath、policyPath、apiKeysPath 和 auditPath。
 
 `-seal-key` 使用 confAES 和随机 IV 在本地加密指定的私钥，回读校验后以 0600 原子替换。重复运行会验证已有密文。兼容存量 OpenSSH 明文文件。开发默认 AES 仅提供基础保护，生产通过 api-go/keys 注入独立环境密钥，换钥前须用旧环境解密迁移。
 
 ## API 接入
 
-管理员在「API 接入」创建 API Key并复制指引。使用 Authorization Bearer 请求头，密钥只显示一次，服务端保留 SHA-256 摘要。新密钥持续有效，直到撤销。路径以后台入口为基准。
+管理员在「API 接入」创建 API Key并复制指引。使用 Authorization Bearer 请求头，服务端使用 SHA-256 摘要鉴权，并以 confAES 加密保存可复制副本。列表只返回元数据。旧密钥仅有摘要，能编辑权限但无法恢复原文。新密钥持续有效，直到撤销。路径以后台入口为基准。
 
 | 权限 | 请求 | 用途 |
 | --- | --- | --- |
 | read | GET api/policy | 读取 policy、online 和 ETag |
-| audit | GET api/audit | 查询最近 256 KiB 审计 |
+| audit | GET api/audit | 查询近期日志或按条件分页查询审计 |
 | invite | POST api/invitations/{alias} | 携带 X-Jump-Request 为 enroll，获取短期邀请 |
 | write | PUT api/policy | 携带 If-Match 和 application/json，提交完整 policy。412 时重新读取后合并 |
 | read | GET api/activity、GET api/groups | 活动摘要、分组清单 |
 | read | GET api/register-command?groupId={id} | 返回 command。省略 groupId 获取固定注册命令，指定未开放组返回 403 |
-| write | POST api/groups | JSON 包含 name、allowTemporary、nodes 和 operators，后两项为 ID 数组。返回 id |
+| write | POST api/groups | JSON 包含 name、allowTemporary、replay、nodes 和 operators，后两项为 ID 数组。返回 id |
 | write | PUT 或 DELETE api/groups?id={id} | 完整替换或删除组，均需 Content-Type 为 application/json |
 | write | POST api/operators | JSON 包含 name、publicKeys、groups，返回 id |
 | write | PUT api/temporary/{alias} | 用 name 修改显示名称，连接别名不变 |
 | admin | GET 或 POST api/accounts、PUT 或 DELETE api/accounts/{id} | 列出、创建、更新或删除子账号。写请求附 X-Jump-Request 为 accounts |
 | admin | GET 或 POST api/keys、DELETE api/keys/{id} | 列出、创建或撤销密钥。写请求附 X-Jump-Request 为 keys，创建时提交 name 和 scopes |
+
+使用 admin 权限调用 PUT api/keys/{id}，提交 name 和 scopes 可修改名称和权限，令牌不变。POST api/keys/{id}/reveal 可读取密钥，旧格式返回 409。两者均需 X-Jump-Request 为 keys，读取和修改都会写入审计。请限制 admin 密钥的分发，生产环境使用独立 AES 密钥。
 
 write 覆盖全局策略，可更改人员公钥和授权。用 PUT api/policy 编辑现有节点、人员和组或批量移除，创建资源使用专用接口。admin 可创建任意权限的密钥，仅授给完全可信的调用方。界面主题、密度和语言保存在浏览器。
 
@@ -149,7 +179,7 @@ curl -fsS -H "Authorization: Bearer $JUMP_API_KEY" "${JUMP_API}register-command?
 
 节点和人员页左侧共用访问组。编辑一个组可同时选择人员与节点。节点的连接时间与 IP 来自主动注册，人员的连接时间和 IP 来自成功建立的目标会话。最近使用时间取会话建立、命令或文件事件的最新值。
 
-审计列表按时间倒序，每页 25 条。GET api/audit?page=1 返回 total、events 与 lines（JSON 行），可按 user、node、event 精确匹配，并以 from、until 指定毫秒时间戳区间，包含起点、排除终点。省略 page 仍返回近期原始日志。
+后台默认查询浏览器本地当天。category=session 按 SSH 连接聚合，category=management 列出管理事件，category=file 列出文件操作。传 connection 查询单次登录的完整时间线，按时间正序分页。省略 category 和 connection 的审计列表按时间倒序，每页 25 条。GET api/audit?page=1 返回 total、events 与 lines（JSON 行），可按 user、node、event 精确匹配，并以 from、until 指定毫秒时间戳区间，包含起点、排除终点。省略 page 仍返回近期原始日志。
 
 ## 临时维护通道
 

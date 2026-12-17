@@ -22,23 +22,24 @@ if (en) {
   const guide = byId('guide')
   guide.querySelector('pageheader')?.setAttribute('heading','AI integration')
   const paragraphs = guide.querySelectorAll('p')
-  paragraphs[0].textContent = 'Issue a key for each client. Store it in JUMP_API_KEY. The token is shown once. Use Bearer authentication.'
+  paragraphs[0].textContent = 'Issue a key for each client. Store it in JUMP_API_KEY. Open an existing key to copy its token. Use Bearer authentication.'
   paragraphs[1].textContent = 'read lists policy and status, audit reads events, invite issues enrollment links, write replaces the entire access policy.'
   paragraphs[2].textContent = 'Save the ETag from GET api/policy. PUT the complete policy object with If-Match and application/json. Reload and merge on 412. The admin scope grants account and API key management.'
 }
+let apiKeys = {}
 let me
 const pages = {
   accounts:['账号','名称','标识','访问组'],
   nodes: ['节点', '节点别名', '状态', '系统账号', '访问组', '最后连接时间', '客户端 IP', '最后使用者', '最后使用时间'],
   operators: ['人员', '姓名', '公钥数量', '访问组', '最后连接时间', '客户端 IP', '最后使用节点', '最后使用时间'],
   groups: ['访问组', '组名', '人员', '节点'],
-  audit: ['近期审计', '时间', '事件', '操作者', '节点', '详情'],
+  audit: ['近期审计', '时间', '事件', '操作者', '节点', '客户端 IP', '详情'],
   keys: ['API Key', '名称', '标识', '权限']
 }
 let current, revision, policy
 let generation = 0
 const filters = byId('filters')
-const dateText = value => value ? new Date(value).toLocaleString('sv-SE',{dateStyle:'short',timeStyle:'short'}) : '—'
+const dateText = value => value ? new Date(value).toLocaleString('sv-SE',{dateStyle:'short',timeStyle:'medium'}) : '—'
 
 async function request(path, options) {
   const response = await fetch('api/' + path, options)
@@ -78,8 +79,7 @@ async function removeGroup() {
 }
 
 function openRecord(item) {
-  if (current === 'audit') details(tr('审计详情','Event'),JSON.stringify(item.event,null,2))
-  else if (current === 'keys') removeSelected([item.id])
+  if (current === 'audit') showAudit(item.event)
   else edit(item.id)
 }
 
@@ -118,24 +118,37 @@ function row(id,values) {
   return item
 }
 
-let auditFilters = {}
-filters.onsubmit = event => {
-  event.preventDefault()
-  auditFilters = {}
-  for (const [name,value] of new FormData(filters)) {
-    if (!value) continue
-    auditFilters[name] = ['from','until'].includes(name)
-      ? new Date(value).getTime() + (name === 'until' ? 60000 : 0)
-      : value.trim()
-  }
-  refresh()
+function localDay() {
+  const now = new Date()
+  return [now.getFullYear(),String(now.getMonth()+1).padStart(2,'0'),String(now.getDate()).padStart(2,'0')].join('-')
 }
-filters.onreset = () => {
-  auditFilters = {}
-  queueMicrotask(refresh)
+
+function auditQuery() {
+  const query = Object.fromEntries(new FormData(filters))
+  const start = new Date((query.day || localDay())+'T00:00:00')
+  delete query.day
+  query.from = start.getTime()
+  query.until = start.setDate(start.getDate()+1)
+  return query
+}
+
+filters.onsubmit = event => event.preventDefault()
+let pendingFilter
+filters.oninput = event => {
+  if (event.isComposing) return
+  clearTimeout(pendingFilter)
+  const update = () => {
+    if (current === 'audit') refresh()
+  }
+  if (['user','node','search'].includes(event.target.name)) {
+    pendingFilter = setTimeout(update,180)
+  } else update()
 }
 
 const eventNames = {
+  'terminal program started':'交互程序启动',
+  'terminal replay saved':'终端回放已保存','terminal replay failed':'终端回放保存失败',
+  'editor diff saved':'文件差异已保存','editor diff unavailable':'文件差异不可用','audit media accessed':'查看回放或差异',
   'account changed':'后台账号变更','temporary renamed':'临时节点改名',
   'temporary enrolled':'临时节点登记','temporary expired':'临时节点过期','temporary revoked':'撤销临时节点',
   'node invitation issued':'签发节点邀请', 'node enrolled':'节点首次登记', 'node online':'反向连接上线',
@@ -143,36 +156,300 @@ const eventNames = {
   'access rejected':'SSH 入口拒绝', 'session rejected':'新会话授权拒绝', 'target connection failed':'目标 SSH 连接失败',
   'session opened':'目标会话建立', 'session exit':'目标进程退出', 'session closed':'会话通道关闭',
   'command requested':'远程命令请求', 'terminal line submitted':'交互终端提交命令',
-  'terminal input could not be reconstructed':'终端输入无法还原', 'file open failed':'文件打开失败',
+  'terminal input could not be reconstructed':'终端输入未确认', 'file open failed':'文件打开失败',
   'file transfer':'文件传输', 'file audit interrupted':'文件审计中断', 'policy changed':'访问策略变更',
-  'policy write failed':'策略保存失败', 'API key changed':'API 密钥变更', 'API request':'API 调用',
+  'policy write failed':'策略保存失败', 'API key revealed':'读取 API 密钥','API key changed':'API 密钥变更', 'API request':'API 调用',
   'admin listener stopped':'后台监听停止', 'jump stopped':'跳板停止', 'key migration failed':'密钥迁移失败'
 }
 const eventLabel = name => en ? name : eventNames[name] ?? name
 
-async function loadAudit({page,pagesize,search},signal) {
-  const query = new URLSearchParams({...auditFilters,page,pagesize,search})
+function clientIP(source) {
+  return source?.replace(/:\d+$/,'').replace(/^\[|\]$/g,'') || ''
+}
+
+const auditLabels = {
+  replayID:'回放 ID',diffID:'差异 ID',mediaID:'资料 ID',truncated:'已截断',replay:'终端回放',kind:'类型',
+  time:'时间',level:'级别',msg:'事件',node:'节点',nodeID:'节点 ID',operator:'操作人',operatorID:'操作人 ID',
+  source:'来源地址',key:'公钥指纹',connection:'连接 ID',command:'命令或输入',input:'记录方式',reason:'原因',
+  path:'路径',uploadBytes:'上传字节',downloadBytes:'下载字节',outcome:'结果',status:'状态码',flags:'标志',
+  openFlags:'打开标志',administrator:'管理员',account:'账号',accountID:'账号 ID',passwordChanged:'密码已更新',
+  name:'名称',group:'分组 ID',groups:'分组',nodes:'节点',operators:'人员',registrationKey:'注册公钥指纹',
+  before:'变更前',after:'变更后',keyID:'密钥 ID',scope:'权限',scopes:'权限',method:'请求方法',error:'错误',
+  allowTemporary:'允许临时注册',forwardPort:'转发端口',publicKeys:'SSH 公钥',hostKey:'主机公钥'
+}
+const auditReasons = {
+  parser:tr('虚拟终端无法读取当前行','Terminal row unavailable'),
+  resize:tr('虚拟终端尺寸更新失败','Terminal resize failed'),
+  redraw:tr('终端重绘后无法确认提示符','Prompt changed after redraw'),
+  no_echo:tr('未匹配到可验证的终端回显，可能是隐藏输入','No verified echo, possibly hidden input'),
+  limit:tr('输入超过审计缓冲区限制','Audit buffer limit exceeded'),
+  history:tr('无法确认历史命令的最终内容','Unverified history entry'),
+  completion:tr('无法确认自动补全后的内容','Unverified completion'),
+  unsupported:tr('未识别的终端编辑操作','Unsupported terminal edit'),
+  encoding:tr('输入不是有效的 UTF-8 文本','Invalid UTF-8 input')
+}
+
+function auditFields(entry, policySnapshot) {
+  const list = document.createElement('dl')
+  list.className = 'row gy-1'
+  for (let [key,value] of Object.entries(entry)) {
+    if (value == null || value === '') continue
+    if (['before','after'].includes(key) && typeof value === 'string') {
+      try { value = JSON.parse(value) } catch { value=tr('旧版快照无法解析','Snapshot unavailable') }
+      policySnapshot = value
+    }
+    const term = document.createElement('dt')
+    term.className = 'col-sm-3 text-break'
+    term.textContent = en ? key : auditLabels[key] || key
+    const field = document.createElement('dd')
+    field.className = 'col-sm-9 text-break'
+    if (key==='msg') value=eventLabel(value)
+    if (key==='time') value=dateText(value)
+    if (key==='reason') value=auditReasons[value] || value
+    if (key==='input') value=({vt:tr('虚拟终端回显','Virtual terminal'),exec:tr('SSH 执行请求','SSH exec'),echo:tr('终端回显','Terminal echo'),
+      history:tr('历史命令与回显匹配','History and echo'),completion:tr('补全与回显匹配','Completion and echo')})[value] || value
+    if (!en && key==='outcome') value=({success:'成功',failed:'失败',interrupted:'中断'})[value] || value
+    if (typeof value==='boolean') value=value?tr('是','Yes'):tr('否','No')
+    if (Array.isArray(value)) value=value.map(id=>policySnapshot?.[key]?.[id]?.name || id).join('、') || '—'
+    if (typeof value==='object') {
+      const fold=document.createElement('details')
+      const title=document.createElement('summary')
+      title.textContent=value.name || tr('查看明细','Details')
+      fold.append(title,auditFields(value,policySnapshot))
+      field.append(fold)
+    } else if (key==='command') {
+      const text = document.createElement('pre')
+      text.className='text-wrap text-break'
+      text.textContent=value
+      field.append(text)
+    } else field.textContent=value
+    list.append(term,field)
+  }
+  return list
+}
+
+function commandCount(confirmed,unresolved) {
+  return [tr(confirmed+' 条命令',confirmed+' commands'),unresolved && tr(unresolved+' 次输入未确认',unresolved+' unverified inputs')].filter(Boolean).join(' · ')
+}
+
+async function loadAudit({page,pagesize},signal) {
+  const query = new URLSearchParams({...auditQuery(),page,pagesize})
   const result = await (await request('audit?' + query,{signal})).json()
-  const events = filters.elements.event
   if (signal.aborted) return {rows:[],total:0}
-  const draft = events.value
-  const labels = result.events || []
-  if (draft && !labels.includes(draft)) labels.push(draft)
-  events.replaceChildren(new Option(tr('全部事件','All events'),''))
-  for (const label of labels) events.add(new Option(eventLabel(label),label))
-  events.value = draft
+  for (const key of ['users','nodes']) {
+    byId('audit-'+key).replaceChildren(...(result[key] || []).map(value=>new Option(value,value)))
+  }
   const rows = result.lines.map((line,index) => {
     const event = JSON.parse(line)
-    const item = row(index,[dateText(event.time),eventLabel(event.msg),event.operator || event.administrator || event.keyID,
-      event.node,event.command || event.path || event.outcome])
+    const summary = result.sessions?.[event.connection]
+    const description = query.get('category')==='session'
+      ? commandCount(summary?.commands || 0,summary?.unresolved || 0)
+      : event.path || event.name || event.account || event.outcome || event.scope || event.method
+    const label = summary && !['session rejected','target connection failed'].includes(event.msg)
+      ? tr('SSH 会话','SSH session') : eventLabel(event.msg)
+    const item = row(index,[dateText(event.time),label,event.operator || event.administrator || event.keyID,event.node,clientIP(event.source),description])
     return {...item,event}
   })
   return {rows,total:result.total}
 }
 
+let player, playerLoader, mediaTrigger
+function clearEditor() {
+  byId('fields').replaceChildren()
+}
+function loadPlayer() {
+  if (playerLoader) return playerLoader
+  playerLoader = new Promise((resolve,reject)=>{
+    const style = document.createElement('link')
+    style.rel = 'stylesheet'
+    style.href = 'player/asciinema-player.css'
+    const script = document.createElement('script')
+    script.src = 'player/asciinema-player.min.js'
+    script.onload = resolve
+    script.onerror = () => {
+      playerLoader = null
+      reject(Error(tr('播放器加载失败','Could not load player')))
+    }
+    document.head.append(style,script)
+  })
+  return playerLoader
+}
+
+function closeMedia() {
+  player?.dispose()
+  player = null
+  byId('mediaBody').replaceChildren()
+  byId('mediaPanel').hidden = true
+  mediaTrigger?.setAttribute('aria-expanded','false')
+  mediaTrigger = null
+}
+
+function clearSession() {
+  closeMedia()
+  byId('sessionList').replaceChildren()
+}
+
+async function renderMedia(item) {
+  const container = document.createElement('div')
+  container.className = 'h-100'
+  container.textContent = tr('加载中…','Loading…')
+  byId('mediaBody').replaceChildren(container)
+  try {
+    if (item.diffID) {
+      const text = await (await request('media/diff/'+item.diffID)).text()
+      if (!container.isConnected) return
+      const diff = document.createElement('pre')
+      for (const line of text.split('\n')) {
+        const part = document.createElement('span')
+        part.className = line.startsWith('+') ? 'text-success' : line.startsWith('-') ? 'text-danger' : ''
+        part.textContent = line+'\n'
+        diff.append(part)
+      }
+      container.replaceChildren(diff)
+    } else {
+      const [data] = await Promise.all([request('media/cast/'+item.replayID).then(res=>res.text()),loadPlayer()])
+      if (!container.isConnected) return
+      container.replaceChildren()
+      const timing = item.offset ? {startAt:item.offset} : {idleTimeLimit:2}
+      player = AsciinemaPlayer.create({data},container,{autoPlay:true,fit:'both',...timing})
+    }
+  } catch(error) { container.textContent = error.message }
+}
+
+function mediaButton(item) {
+  const button = document.createElement('button')
+  button.type = 'button'
+  button.className = 'btn btn-link p-0 ms-2 lh-1 align-baseline'
+  const icon = document.createElement('i')
+  icon.className = item.diffID ? 'bi bi-file-diff' : 'bi bi-play-circle'
+  button.append(icon)
+  button.title = item.diffID ? tr('文件差异','File diff')+' · '+item.path :
+    tr('终端回放','Replay')+(item.truncated ? tr('（部分）',' (partial)') : '')+' · '+dateText(item.time)
+  button.setAttribute('aria-label',button.title)
+  button.setAttribute('aria-controls','mediaPanel')
+  button.setAttribute('aria-expanded','false')
+  button.onclick = ()=>{
+    if (mediaTrigger===button) return closeMedia()
+    closeMedia()
+    mediaTrigger = button
+    button.setAttribute('aria-expanded','true')
+    byId('mediaTitle').textContent = button.title
+    byId('mediaPanel').hidden = false
+    button.scrollIntoView({block:'nearest'})
+    renderMedia(item)
+  }
+  return button
+}
+
+function commandList(box,heading,entries,media) {
+  const casts = media.filter(x=>x.msg==='terminal replay saved')
+  const markers = new Map(media.filter(x=>x.msg==='terminal program started').map(x=>[x.commandID,x]))
+  const diffs = new Map(media.filter(x=>x.diffID && x.commandID).map(x=>[x.commandID,x]))
+  const legacy = new Map()
+  let last
+  for (const entry of entries) {
+    if (entry.command) last = entry
+    if (entry.diffID && !entry.commandID && last && /^(?:\S*\/)?vi[m]?\s/.test(last.command) &&
+        last.command.endsWith(' '+entry.path)) legacy.set(last,entry)
+  }
+  for (const item of casts) heading.append(mediaButton(item))
+  for (const item of entries) {
+    if (item.diffID && !item.commandID && ![...legacy.values()].includes(item)) heading.append(mediaButton(item))
+  }
+  const output = document.createElement('div')
+  output.className = 'bg-dark font-monospace rounded p-3'
+  output.dataset.bsTheme = 'dark'
+  for (const item of entries) {
+    if (!item.command) continue
+    const row = document.createElement('div')
+    row.className = 'd-flex align-items-baseline gap-3 py-1'
+    const time = document.createElement('time')
+    time.className = 'text-white-50 small text-nowrap'
+    time.dateTime = item.time
+    time.title = dateText(item.time)
+    time.textContent = time.title.slice(-8)
+    const body = document.createElement('div')
+    body.className = 'text-break'
+    const code = document.createElement('code')
+    code.className = 'text-info'
+    code.textContent = item.command
+    body.append(code)
+    const diff = diffs.get(item.commandID) || legacy.get(item)
+    const marker = markers.get(item.commandID)
+    if (diff) body.append(mediaButton(diff))
+    else if (marker) {
+      const cast = casts.find(x=>x.replayID===marker.replayID)
+      if (cast) body.append(mediaButton({...cast,offset:marker.offset}))
+    } else if (!item.commandID && casts.length===1 && (item.input==='exec' ||
+      /^(?:\S*\/)?(?:vi|vim|nvim|nano|less|top|htop)(?:\s|$)/.test(item.command))) {
+      body.append(mediaButton(casts[0]))
+    }
+    row.append(time,body)
+    output.append(row)
+  }
+  box.append(heading)
+  if (output.childElementCount) box.append(output)
+}
+
+async function showAudit(event,page=1) {
+  if (!event.connection) {
+    show(eventLabel(event.msg),true)
+    byId('fields').append(auditFields(event))
+    return
+  }
+  const title = tr('会话详情','Session details')+' · '+dateText(event.time)
+  clearSession()
+  const dialog = byId('sessionDialog')
+  dialog.state.title = title
+  dialog.show()
+  const fields = byId('sessionList')
+  const box = document.createElement('div')
+  fields.append(box)
+  try {
+    const params = new URLSearchParams({connection:event.connection,page,pagesize:100})
+    const result = await (await request('audit?'+params)).json()
+    if (!box.isConnected) return
+    const entries = result.lines.map(line=>JSON.parse(line))
+    const commands = entries.filter(entry=>entry.command)
+    const heading = document.createElement('h6')
+    const missing = entries.filter(entry=>entry.msg==='terminal input could not be reconstructed')
+    heading.textContent = [result.total>100 && tr('本页','This page'),commandCount(commands.length,missing.length)].filter(Boolean).join(' · ')
+    commandList(box,heading,entries,result.media || [])
+    if (missing.length) {
+      const note = document.createElement('p')
+      note.className='text-warning-emphasis'
+      note.textContent=tr('部分输入无法确认，命令清单可能不完整。','Some input could not be verified. The list may be incomplete.')
+      box.append(note)
+    }
+    for (const entry of entries) {
+      if (entry.command || entry.diffID || ['session opened','session closed','terminal program started',
+        'terminal replay saved','terminal input could not be reconstructed'].includes(entry.msg) ||
+        (entry.msg==='session exit' && entry.status===0)) continue
+      const detail = document.createElement('details')
+      const summary = document.createElement('summary')
+      summary.textContent = [dateText(entry.time),eventLabel(entry.msg),entry.path || entry.command || entry.status].filter(v=>v!=null).join(' · ')
+      const {operator,operatorID,node,nodeID,source,key,connection,msg,time,level,...extra} = entry
+      detail.append(summary,auditFields(extra))
+      if (event.msg==='file transfer' && event.time===entry.time) detail.open=true
+      box.append(detail)
+    }
+    for (const [label,number] of [[tr('上一页','Previous'),page-1],[tr('下一页','Next'),page+1]]) {
+      if (number<1 || number>Math.ceil(result.total/100)) continue
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'btn btn-link'
+      button.textContent = label
+      button.onclick = ()=>showAudit(event,number)
+      box.append(button)
+    }
+  } catch(error) { box.textContent = error.message }
+}
+
 async function loadItems(section, serial) {
   if (section === 'keys') {
     const keys = await (await request('keys')).json()
+    if (serial !== generation) return []
+    apiKeys = Object.fromEntries(keys.map(key=>[key.id,key]))
     return keys.map(key=>row(key.id,[key.name,key.id,key.scopes.join(' · ')]))
   }
   const [response,activityResponse] = await Promise.all([request('policy'),request('activity')])
@@ -218,6 +495,7 @@ async function refresh() {
   if (current === 'nodes') workspace.command = ''
   byId('status').textContent = ''
   filters.hidden = current !== 'audit'
+  if (current === 'audit' && !filters.elements.day.value) filters.elements.day.value = localDay()
   byId('guide').hidden = current !== 'keys'
   const columns = pages[current].slice(1).map((label,index)=>({name:'field'+index,label:translate(label)}))
   try {
@@ -227,7 +505,7 @@ async function refresh() {
     const previous = workspace.source
     workspace.columns = columns
     workspace.action = current === 'audit' ? {label:tr('查看','View'),icon:'eye'} :
-      current === 'keys' ? {label:tr('撤销','Revoke'),icon:'trash'} : {label:tr('编辑','Edit'),icon:'pencil'}
+      {label:tr('编辑','Edit'),icon:'pencil'}
     workspace.source = ListDataSource.create({...options,pagesize:25})
     previous.dispose()
     byId('records').state.searchdraft = ''
@@ -280,7 +558,7 @@ function choices(label, name, values, selected = []) {
 
 function show(title, readonly) {
   byId('editor').state.title = title
-  byId('fields').replaceChildren()
+  clearEditor()
   byId('error').textContent = ''
   byId('submit').hidden = readonly
   byId('editor').show()
@@ -309,7 +587,7 @@ function mutate(path, method, value, action) {
 
 function edit(id, section = Hash.jumpPage) {
   const once = section === 'nodes' && temporary[id]
-  const item = once || (id ? policy[section][id] : {})
+  const item = once || (id ? (section === 'keys' ? apiKeys[id] : policy[section][id]) : {})
   const self = section === 'password' || (section === 'accounts' && id === me.id)
   const title = self ? tr('修改密码','Change password') : item.name || id || (section === 'groups' ? tr('新增组','New group') : createLabel())
   show(title,false)
@@ -327,6 +605,8 @@ function edit(id, section = Hash.jumpPage) {
     } else if (section === 'groups') {
       const label = tr('允许临时注册（关闭会撤销本组临时通道）','Allow temporary registration (disabling revokes active tunnels)')
       choices(tr('临时节点','Temporary nodes'),'allowTemporary',[label],item.allowTemporary ? [label] : [])
+      const replayLabel=tr('记录终端输出，并优先显示 vi/vim 文件差异（可能包含敏感内容）','Record terminal output and show vi/vim diffs first (may contain sensitive data)')
+      choices(tr('终端回放','Replay'),'replay',[replayLabel],item.replay ? [replayLabel] : [])
       choices('人员','operators',Object.keys(policy.operators),item.operators)
       choices('节点','nodes',Object.keys(policy.nodes),item.nodes)
     } else if (section === 'operators') {
@@ -335,7 +615,25 @@ function edit(id, section = Hash.jumpPage) {
     } else if (section === 'accounts') {
       passwordField(!!id)
       choices(tr('可管理分组','Managed groups'),'groups',Object.keys(policy.groups),item.groups)
-    } else choices('权限','scopes',['read','audit','invite','write','admin'],['read'])
+    } else {
+      choices('权限','scopes',['read','audit','invite','write','admin'],item.scopes || ['read'])
+      if (id) {
+        const copy = document.createElement('button')
+        copy.type = 'button'
+        copy.className = 'btn btn-link'
+        copy.disabled = !item.recoverable
+        copy.textContent = item.recoverable ? tr('复制 API Key','Copy API key') : tr('旧密钥仅存摘要，无法复制','Legacy key cannot be recovered')
+        copy.onclick = async ()=>{
+          try {
+            const response = await mutate('keys/'+id+'/reveal','POST',undefined,'keys')
+            const {token} = await response.json()
+            await navigator.clipboard.writeText(token)
+            Toast.show(tr('API Key 已复制','API key copied'),{type:'success',buttons:[]})
+          } catch(error) { byId('error').textContent = error.message }
+        }
+        byId('fields').append(copy)
+      }
+    }
   }
   byId('edit-form').onsubmit = async event => {
     event.preventDefault()
@@ -352,14 +650,15 @@ function edit(id, section = Hash.jumpPage) {
         return
       }
       if (section === 'keys') {
-        const response = await mutate('keys','POST',{name,scopes:data.getAll('scopes')},'keys')
-        details('请立即保存密钥，仅显示一次',(await response.json()).token)
+        const response = await mutate(id?'keys/'+id:'keys',id?'PUT':'POST',{name,scopes:data.getAll('scopes')},'keys')
+        if (id) byId('editor').hide()
+        else details(tr('API Key 已创建','API key created'),(await response.json()).token)
       } else {
         if (section === 'accounts') await mutate(id ? 'accounts/'+id : 'accounts',id?'PUT':'POST',{name,password,groups},'accounts')
         else if (once) await mutate('temporary/'+id,'PUT',{name})
         else {
           const record = {...item,name}
-          if (section === 'groups') Object.assign(record,{allowTemporary:data.has('allowTemporary'),operators:data.getAll('operators'),nodes:data.getAll('nodes')})
+          if (section === 'groups') Object.assign(record,{replay:data.has('replay'),allowTemporary:data.has('allowTemporary'),operators:data.getAll('operators'),nodes:data.getAll('nodes')})
           if (section === 'nodes') record.account = data.get('account').trim()
           if (section === 'operators') record.publicKeys = data.get('publicKeys').split('\n').map(line=>line.trim()).filter(Boolean)
           if (!id) await mutate(section,'POST',{...record,groups})

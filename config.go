@@ -51,6 +51,7 @@ type operatorConfig struct {
 type groupConfig struct {
 	Name           string
 	AllowTemporary bool
+	Replay         bool
 	Nodes          []string
 	Operators      []string
 }

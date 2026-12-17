@@ -1,6 +1,6 @@
-# v0.0.1 验证
+# 验证
 
-在模块目录使用 Go 1.25+ 和非 root 账号。OpenSSH 集成测试需要 ssh、sshd、ssh-keygen、scp、curl、htpasswd 和 Python 3。测试使用临时目录、回环地址和独立密钥。
+在模块目录按 README 配置 libghostty-vt，使用 Go 1.26+ 和非 root 账号。OpenSSH 集成测试需要 ssh、sshd、ssh-keygen、scp、curl、htpasswd 和 Python 3。测试使用临时目录、回环地址和独立密钥。
 
 ```sh
 GOWORK=off go vet ./...
@@ -16,3 +16,16 @@ JUMP_TEST_EXPIRY=1 python3 tests/openssh.py
 - API 覆盖子账号、密码修改、撤权、禁止越权、动态创建组、获取命令和删除组。浏览器人工或自动验证选择不同组时显示命令与剪贴板一致。
 - Darwin arm64、Apple M3 Max，BenchmarkDelegatedView 约 102 ns/op，样本含两组、一位共享人员，仅测内存过滤。
 - 当前工作区无 ai/tools/getExports，使用 GOWORK=off go doc . 和源码路由交叉核对。服务为 main 包，无供外部导入的 Go API。
+
+## 交互终端
+
+- 单元测试覆盖仅回显局部重绘的历史命令、备用屏幕、隐藏输入、粘贴和终端补全。真实 SSH 测试使用 Bash 验证方向键和退格。
+- GOWORK=off go test -bench=TerminalAudit -benchmem 轮流向 1、100、1000 个 80×24 虚拟终端提交短命令，计入回显解析和 JSON 审计编码，输出到 io.Discard。Linux amd64、i5-12400F、2 核容器中约 3.6 至 4.0 微秒每次。原生内存未计入 Go 分配指标。此结果不代表 SSH 连接容量。
+
+- 多行粘贴、连续提交、粘贴取消和备用屏幕隔离有单元测试。集成测试覆盖关闭回放、带 PTY 的 exec 输出、加密落盘和未授权访问拒绝。
+- 实机验证使用隔离组与临时文本文件，核对历史命令、Tab 补全、实际粘贴、vi 启动及编辑、差异优先展示和终端播放。
+
+## v0.0.2 发布验证
+
+- Linux amd64 双核容器运行 go vet、单元测试、竞态检测和基准测试。BenchmarkDelegatedView 为 107.4 ns/op，BenchmarkTerminalAudit 在 1、100、1000 个终端下分别为 3378、3509、3763 ns/op，均为 608 B/op、29 allocs/op。
+- 浏览器验证 15 条命令各占独立行，切换差异、播放、收起时保持单个会话弹窗，收起后释放播放器。
