@@ -23,6 +23,7 @@ type server struct {
 	config      atomic.Pointer[runtimeConfig]
 	audit       *slog.Logger
 	mu          sync.Mutex
+	active      map[string]map[string]int
 	temporary   map[string]*temporaryNode
 	online      map[string]*ssh.ServerConn
 }
@@ -90,7 +91,11 @@ func (s *server) authenticate(metadata ssh.ConnMetadata, key ssh.PublicKey) (*ss
 		s.audit.Info("access rejected", "operator", cfg.Operators[identity].Name, "operatorID", identity, "node", name, "nodeID", alias, "key", fingerprint, "source", metadata.RemoteAddr().String())
 		return nil, fmt.Errorf("access denied")
 	}
-	return &ssh.Permissions{Extensions: map[string]string{"nodeID": alias, "identity": identity, "role": role, "key": fingerprint}}, nil
+	extensions := map[string]string{"nodeID": alias, "identity": identity, "role": role, "key": fingerprint}
+	if s.temporary[alias] != nil {
+		extensions["temporary"] = "true"
+	}
+	return &ssh.Permissions{Extensions: extensions}, nil
 }
 
 func (s *server) handle(ctx context.Context, socket net.Conn) {

@@ -164,6 +164,9 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) {
 		if event.Node != "" {
 			aliases[event.Node] = true
 		}
+		if q.Get("nodeID") != "" && event.NodeID != q.Get("nodeID") || q.Get("userID") != "" && event.OperatorID != q.Get("userID") {
+			continue
+		}
 		if q.Get("user") != "" && user != q.Get("user") && event.OperatorID != q.Get("user") || q.Get("node") != "" && event.Node != q.Get("node") && event.NodeID != q.Get("node") || q.Get("event") != "" && event.Msg != q.Get("event") {
 			continue
 		}

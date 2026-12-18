@@ -299,7 +299,7 @@ def integration(directory):
             installed=next(k for k,v in registered["nodes"].items() if v["name"]=="installed")
             assert registered["nodes"][installed]["account"] == account
             assert all(installed not in group["nodes"] for group in registered["groups"].values())
-        # Run two foreground installers on one machine against a real sshd.
+        # Run two background tunnels on one machine against a real sshd.
         tools = directory / "installer-tools"
         home = directory / "installer-home"
         if not shutil.which("flock"):
@@ -316,15 +316,21 @@ def integration(directory):
                 return json.load(response)
 
         def temporary():
-            proc = subprocess.Popen([*args,maintenance],env=env,stdout=subprocess.PIPE,text=True)
-            processes.append(proc)
-            alias = proc.stdout.readline().strip()
+            result = subprocess.run([*args,maintenance],env=env,capture_output=True,text=True,check=True,timeout=5)
+            alias = result.stdout.split()[-1].split("@")[0]
             assert len(alias) == 12 and alias.isalnum(), alias
-            until(lambda: snapshot()["online"].get(alias))
-            return alias, proc
+            assert not result.stderr and result.stdout==f"ssh -p {jump_port} {alias}@127.0.0.1\n"
+            assert snapshot()["online"].get(alias)
+            return alias
 
-        first, one = temporary()
-        second, two = temporary()
+        # Enrollment succeeds but jump refuses a different reverse port.
+        broken = (directory / "register.sh").read_text().replace("127.0.0.1:$forward_port:", "127.0.0.1:1:")
+        failed = subprocess.run(["sh","-s","--",maintenance],input=broken,env=env,capture_output=True,text=True,timeout=5)
+        assert failed.returncode and not failed.stdout
+        assert not list((home / ".ssh").glob(".jump.*"))
+        assert "jump-temp-" not in (home / ".ssh/authorized_keys").read_text()
+        first = temporary()
+        second = temporary()
         state = snapshot()
         assert first != second and first not in state["policy"]["nodes"]
         assert state["temporary"][first]["groupId"] == maintenance
@@ -333,32 +339,37 @@ def integration(directory):
             assert subprocess.check_output(ssh("ssh","denied",address,"printf ok"),timeout=5)==b"ok"
             assert subprocess.run(ssh("ssh","operator",address,"true"),timeout=5).returncode==255
         if os.getenv("JUMP_TEST_EXPIRY"):
-            idle, unused = temporary()
+            idle = temporary()
             address=first+"@127.0.0.1"
             active=[subprocess.Popen(ssh("ssh","denied",address,"cat"),stdin=subprocess.PIPE) for _ in range(2)]
             processes.extend(active)
             until(lambda:snapshot()["temporary"][first]["sessions"]==2)
+            with admin("/api/policy?live=1") as response:
+                live=json.load(response)
+                assert "policy" not in live and live["active"][first][bob]==2
+            with admin(f"/api/audit?page=1&category=session&nodeID={first}&userID={bob}") as response:
+                matches = [json.loads(line) for line in json.load(response)["lines"]]
+                assert len(matches)>=2
+                assert all(item["nodeID"]==first and item["operatorID"]==bob and item["temporary"] for item in matches)
             active[0].communicate(timeout=5)
             until(lambda:idle not in snapshot()["temporary"])
-            unused.wait(timeout=5)
+            assert snapshot()["active"][first][bob]==1
             assert snapshot()["temporary"][first]["sessions"]==1
             active[1].communicate(timeout=5)
             until(lambda:snapshot()["temporary"][first].get("expiresAt"))
             assert snapshot()["online"][first]
             until(lambda:first not in snapshot()["temporary"])
-            one.wait(timeout=5)
-            first, one = temporary()
-            second, two = temporary()
-        one.terminate()
-        one.wait(timeout=5)
-        until(lambda: snapshot()["temporary"][first].get("expiresAt"))
+            first = temporary()
+            second = temporary()
+        # Revoking one tunnel must leave the other online.
+        with admin("/api/temporary/"+first, method="DELETE",headers={"X-Jump-Request":"revoke"}):
+            pass
         assert snapshot()["online"][second]
         with admin("/api/temporary/"+second, method="DELETE",headers={"X-Jump-Request":"revoke"}):
             pass
-        two.wait(timeout=5)
         assert second not in snapshot()["temporary"]
+        until(lambda: not list((home / ".ssh").glob(".jump.*")))
         assert "jump-temp-" not in (home / ".ssh/authorized_keys").read_text()
-        assert not list((home / ".ssh").glob(".jump.*"))
         if os.getenv("JUMP_TEST_EXPIRY"):
             until(lambda: first not in snapshot()["temporary"])
         print("Concurrent temporary enrollment, group access, disconnect, revocation and cleanup passed.")

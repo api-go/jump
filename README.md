@@ -179,6 +179,8 @@ curl -fsS -H "Authorization: Bearer $JUMP_API_KEY" "${JUMP_API}register-command?
 
 节点和人员页左侧共用访问组。编辑一个组可同时选择人员与节点。节点的连接时间与 IP 来自主动注册，人员的连接时间和 IP 来自成功建立的目标会话。最近使用时间取会话建立、命令或文件事件的最新值。
 
+节点和人员页每 10 秒刷新连接状态。GET api/policy?live=1 仅返回 online、temporary 和 active。active[节点 ID 或临时别名][人员 ID] 是已接受的会话通道数，包含 SSH、exec、SCP 等，不包含节点反向连接。点击连接数按 nodeID 或 userID 查询会话审计。
+
 后台默认查询浏览器本地当天。category=session 按 SSH 连接聚合，category=management 列出管理事件，category=file 列出文件操作。传 connection 查询单次登录的完整时间线，按时间正序分页。省略 category 和 connection 的审计列表按时间倒序，每页 25 条。GET api/audit?page=1 返回 total、events 与 lines（JSON 行），可按 user、node、event 精确匹配，并以 from、until 指定毫秒时间戳区间，包含起点、排除终点。省略 page 仍返回近期原始日志。
 
 ## 临时维护通道
@@ -189,9 +191,9 @@ curl -fsS -H "Authorization: Bearer $JUMP_API_KEY" "${JUMP_API}register-command?
 curl -fsSL https://jump.example.net/register.sh | sh -s -- 'G12345678901'
 ```
 
-标准输出首行是服务端分配的 12 位别名。此时登记已完成，反向连接可能仍在建立。调用方通过 GET api/policy 检查 online[别名]，然后把别名发给该组运维人员。访问仍需个人 SSH 私钥。组内所有成员都能访问该组的每条临时通道。同一机器允许并行多次注册，同一系统账号下的通道共享文件和权限。
+反向转发确认成功后脚本立即返回。成功时标准输出仅一行可复制的命令 `ssh -p <端口> <12 位别名>@<域名>`，失败时错误写入标准错误流。域名取自脚本请求，SSH 端口取自 listen 配置，对外端口需与监听端口一致。转发成功不代表操作员有组权限或目标 sshd 可登录。访问仍需个人 SSH 私钥。组内所有成员都能访问该组的每条临时通道。同一机器允许并行多次注册，同一系统账号下的通道共享文件和权限。
 
-脚本前台运行一次，不使用 systemd，不自动重连。正常退出或收到 TERM 时清理本次注册密钥和带独立标记的授权行。断电或强杀可能留下文件。注册后 10 分钟无人使用，或最后一个管理员会话结束满 10 分钟，服务端关闭反向通道并删除内存记录。SSH、执行命令和 SCP 各按会话计数，反向连接和保活不延长时限。关闭开关、删除组或重启 jump 会立即结束临时通道。审计日志保留。
+OpenSSH 在后台运行一次，不使用 systemd，不自动重连。通道关闭后后台清理进程移除本次注册密钥和带独立标记的授权行。断电或强杀可能留下文件。注册后 10 分钟无人使用，或最后一个管理员会话结束满 10 分钟，服务端关闭反向通道并删除内存记录。SSH、执行命令和 SCP 各按会话计数，反向连接和保活不延长时限。关闭开关、删除组或重启 jump 会立即结束临时通道。审计日志保留。
 
 | 接口 | 用法 |
 |---|---|

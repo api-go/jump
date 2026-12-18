@@ -57,7 +57,7 @@
 </head>
 <body $class="LocalStorage.jumpDensity==='sm'?'ui-sm':LocalStorage.jumpDensity==='lg'?'ui-lg':''" class="d-flex flex-column vh-100 overflow-hidden">
   <header class="border-bottom px-3 d-flex">
-    <Nav id="topNav" icons-on-small class="flex-fill" $.state.brand="State.brand" $.state.list="State.nav" .changebind="*" $.state.value="Hash.jumpPage" $onchange="Hash.jumpPage=event.detail">
+    <Nav id="topNav" icons-on-small class="flex-fill" $.state.brand="State.brand" $.state.list="State.nav" .changebind="*" $.state.value="Hash.jumpPage" $onchange="if(event.detail==='audit')Hash.jumpAudit=null;Hash.jumpPage=event.detail">
     </Nav>
   </header>
   <main class="d-flex flex-column flex-md-row flex-fill overflow-hidden">
@@ -70,7 +70,7 @@
             <button class="btn btn-link" $if="workspace.admin" $title="tr('删除组','Delete group')" $aria-label="tr('删除组','Delete group')" $disabled="workspace.busy||!workspace.group" $onclick="removeGroup()"><i class="bi bi-trash"></i></button>
           </template>
         </Toolbar>
-        <List class="flex-fill" auto-select labelfield="label" iconfield="icon" $.state.list="workspace.groups" $.state.selectedItem="workspace.group ?? 0" $onitemclick="selectGroup(event.detail.item.name)"></List>
+        <List class="flex-fill" auto-select labelfield="label" iconfield="icon" $.state.list="workspace.groups" $.state="{selectedItem:workspace.group ?? 0}" $onitemclick="event.currentTarget.state.selectedItem=event.detail.item.id;selectGroup(event.detail.item.name)"></List>
       </div>
     </LeftPanel>
     <section class="d-flex flex-column flex-fill overflow-hidden">
@@ -101,7 +101,7 @@
       </form>
       <PagedList id="records" class="flex-fill ui-link" height="100%" view="table" freeze-first $.state.searchable="Hash.jumpPage!=='audit'" search-on-enter selectable
         $.source="workspace.source" $.state.columns="workspace.columns" $.state.rowaction="workspace.action"
-        $.state.selectable="Hash.jumpPage!=='audit'" $onrowaction="openRecord(event.detail.item)" $onitemclick="openRecord(event.detail.item)">
+        $.state.selectable="Hash.jumpPage!=='audit'" $onrowaction="openRecord(event.detail.item)" $onitemclick="activateRecord(event.detail.item)">
         <template slot="toolbar-actions">
           <button class="btn btn-link" $if="Hash.jumpPage!=='audit'" $title="tr('刷新','Refresh')" $aria-label="tr('刷新','Refresh')" $onclick="refresh()"><i class="bi bi-arrow-clockwise"></i></button>
           <button class="btn btn-link" $if="['operators','keys'].includes(Hash.jumpPage)||(Hash.jumpPage==='accounts'&&workspace.admin)" $disabled="workspace.busy" $title="createLabel()" $aria-label="createLabel()" $onclick="edit()"><i class="bi bi-plus-lg"></i></button>

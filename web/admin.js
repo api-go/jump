@@ -1,6 +1,6 @@
 const byId = id => document.getElementById(id)
 const vocabulary = {
-  '节点':'Nodes','人员':'People','访问组':'Access groups','审计':'Audit','近期审计':'Audit history',
+  '当前连接':'Active sessions','节点':'Nodes','人员':'People','访问组':'Access groups','审计':'Audit','近期审计':'Audit history',
   '名称':'Name','姓名':'Name','公钥数量':'Keys','状态':'Status','节点别名':'Alias','系统账号':'Account',
   '在线':'Online','离线':'Offline','时间':'Time','事件':'Event','操作者':'Actor','详情':'Details',
   '最后连接时间':'Last connected','最后使用时间':'Last used','最后使用者':'Last user','最后使用节点':'Last node','客户端 IP':'Client IP',
@@ -36,7 +36,7 @@ const pages = {
   audit: ['近期审计', '时间', '事件', '操作者', '节点', '客户端 IP', '详情'],
   keys: ['API Key', '名称', '标识', '权限']
 }
-let current, revision, policy
+let current, revision, policy, lastActivity, liveTimer
 let generation = 0
 const filters = byId('filters')
 const dateText = value => value ? new Date(value).toLocaleString('sv-SE',{dateStyle:'short',timeStyle:'medium'}) : '—'
@@ -64,8 +64,7 @@ async function copyCommand() {
 
 function editGroup(name) { edit(name,'groups') }
 function selectGroup(name) {
-  workspace.group = name
-  refresh()
+  Hash.jumpGroup = name || ''
 }
 
 async function removeGroup() {
@@ -76,6 +75,20 @@ async function removeGroup() {
     await save(next)
     selectGroup(null)
   } catch (error) { byId('status').textContent = error.message }
+}
+
+function activateRecord(item) {
+  if (!workspace.admin || !['nodes','operators'].includes(current)) return openRecord(item)
+  const field = current==='nodes' ? 'node' : 'user'
+  const label = temporary[item.id] ? item.id : policy[current][item.id].name
+  Hash.jumpAudit = {field,id:item.id,label}
+  Hash.jumpPage = 'audit'
+}
+
+function restoreAudit() {
+  const target = Hash.jumpAudit
+  filters.reset()
+  if (['node','user'].includes(target?.field)) filters.elements[target.field].value = target.label
 }
 
 function openRecord(item) {
@@ -125,6 +138,11 @@ function localDay() {
 
 function auditQuery() {
   const query = Object.fromEntries(new FormData(filters))
+  const target = Hash.jumpAudit
+  if (['node','user'].includes(target?.field) && query[target.field]===target.label) {
+    query[target.field+'ID'] = target.id
+    delete query[target.field]
+  }
   const start = new Date((query.day || localDay())+'T00:00:00')
   delete query.day
   query.from = start.getTime()
@@ -247,7 +265,7 @@ async function loadAudit({page,pagesize},signal) {
       : event.path || event.name || event.account || event.outcome || event.scope || event.method
     const label = summary && !['session rejected','target connection failed'].includes(event.msg)
       ? tr('SSH 会话','SSH session') : eventLabel(event.msg)
-    const item = row(index,[dateText(event.time),label,event.operator || event.administrator || event.keyID,event.node,clientIP(event.source),description])
+    const item = row(index,[dateText(event.time),event.temporary && query.get('category')==='session' ? '⏳ '+tr('临时会话','Temporary session') : label,event.operator || event.administrator || event.keyID,event.node,clientIP(event.source),description])
     return {...item,event}
   })
   return {rows,total:result.total}
@@ -428,7 +446,7 @@ async function showAudit(event,page=1) {
       const detail = document.createElement('details')
       const summary = document.createElement('summary')
       summary.textContent = [dateText(entry.time),eventLabel(entry.msg),entry.path || entry.command || entry.status].filter(v=>v!=null).join(' · ')
-      const {operator,operatorID,node,nodeID,source,key,connection,msg,time,level,...extra} = entry
+      const {operator,operatorID,node,nodeID,source,key,connection,msg,time,level,temporary,...extra} = entry
       detail.append(summary,auditFields(extra))
       if (event.msg==='file transfer' && event.time===entry.time) detail.open=true
       box.append(detail)
@@ -460,11 +478,12 @@ async function loadItems(section, serial) {
   policy = snapshot.policy
   temporary = snapshot.temporary || {}
   for (const name of ['nodes','operators','groups']) policy[name] ??= {}
-  if (!Object.hasOwn(policy.groups,workspace.group)) workspace.group = null
+  workspace.group = Object.hasOwn(policy.groups,Hash.jumpGroup) ? Hash.jumpGroup : null
+  if (Hash.jumpGroup && !workspace.group) Hash.jumpGroup = ''
   workspace.command = policy.groups[workspace.group]?.allowTemporary
     ? fixedCommand + " -s -- '" + workspace.group + "'" : fixedCommand
   workspace.groups = [{id:0,name:null,label:tr('全部','All'),icon:'collection'},
-    ...Object.keys(policy.groups).map(name=>({id:name,name,label:policy.groups[name].name,icon:'folder'}))]
+    ...Object.keys(policy.groups).sort((a,b)=>policy.groups[a].name.localeCompare(policy.groups[b].name,'zh-CN',{numeric:true}) || a.localeCompare(b)).map(name=>({id:name,name,label:policy.groups[name].name,icon:'folder'}))]
   if (section === 'accounts') {
     const accounts = me.admin ? await (await request('accounts')).json() : {}
     if (serial !== generation) return []
@@ -473,22 +492,61 @@ async function loadItems(section, serial) {
     return Object.entries(policy.accounts).map(([id,user])=>row(id,[user.name,id,user.admin ? tr('全部','All') :
       (user.groups || Object.keys(policy.groups)).map(g=>policy.groups[g]?.name).filter(Boolean).join('、')]))
   }
+  lastActivity = activity
+  return connectionRows(section,snapshot,activity)
+}
+
+function connectionRows(section,snapshot,activity) {
   const rows = []
+  const peers = new Map()
+  for (const [node,users] of Object.entries(snapshot.active || {})) {
+    for (const [user,count] of Object.entries(users)) {
+      const id = section==='nodes' ? node : user
+      const label = section==='nodes' ? policy.operators[user]?.name || user :
+        policy.nodes[node]?.name || temporary[node]?.name || node
+      const entry = peers.get(id) || {count:0,names:[]}
+      entry.count += count
+      entry.names.push((temporary[node] && section==='operators' ? '⏳ ' : '')+label+(count>1 ? ' ×'+count : ''))
+      peers.set(id,entry)
+    }
+  }
   for (const [name,item] of Object.entries(section === 'nodes' ? {...policy.nodes,...temporary} : policy[section])) {
     const once = section === 'nodes' && temporary[name]
     if (workspace.group && once?.groupId !== workspace.group && !policy.groups[workspace.group][section]?.includes(name)) continue
     const history = activity[section]?.[name] || activity[section]?.[item.name] || {}
     const membership = policy.groups[once?.groupId]?.name || Object.keys(policy.groups).filter(group=>policy.groups[group][section]?.includes(name)).map(g=>policy.groups[g].name).join('、')
     const values = section === 'nodes'
-      ? [once && item.name ? item.name + " · " + name : item.name || name,(once ? tr('临时 · ','Temporary · ') : '') + (snapshot.online[name] ? tr('在线','Online') : tr('离线','Offline')),item.account,membership]
+      ? [once && item.name ? item.name + " · " + name : item.name || name,(once ? tr('⏳ 临时 · ','⏳ Temporary · ') : '') + (snapshot.online[name] ? tr('在线','Online') : tr('离线','Offline')),item.account,membership]
       : [item.name,String(item.publicKeys?.length || 0),membership]
     values.push(dateText(history.connected),history.ip,section === 'nodes' ? policy.operators[history.user]?.name || history.user : policy.nodes[history.node]?.name || history.node,dateText(history.used))
+    const peer = peers.get(name)
+    const active = peer ? peer.count+' · '+peer.names.sort().join('、') : '0'
+    values.splice(workspace.admin ? 0 : 1,0,active)
     rows.push(row(name,values))
   }
   return rows
 }
 
+function monitorConnections(serial) {
+  if (serial!==generation || !['nodes','operators'].includes(current)) return
+  liveTimer = setTimeout(async ()=>{
+    try {
+      if (document.hidden || byId('editor').classList.contains('show')) return
+      const response = await request('policy?live=1')
+      const snapshot = await response.json()
+      if (serial!==generation || byId('editor').classList.contains('show')) return
+      if (response.headers.get('ETag')!==revision) return refresh()
+      temporary = snapshot.temporary || {}
+      await workspace.source.setItems(connectionRows(current,snapshot,lastActivity))
+      byId('status').textContent = ''
+    } catch(error) {
+      if (serial===generation) byId('status').textContent = error.message
+    } finally { monitorConnections(serial) }
+  },10000)
+}
+
 async function refresh() {
+  clearTimeout(liveTimer)
   const serial = ++generation
   current = ['accounts','operators','audit','keys'].includes(Hash.jumpPage) ? Hash.jumpPage : 'nodes'
   workspace.busy = true
@@ -497,7 +555,9 @@ async function refresh() {
   filters.hidden = current !== 'audit'
   if (current === 'audit' && !filters.elements.day.value) filters.elements.day.value = localDay()
   byId('guide').hidden = current !== 'keys'
-  const columns = pages[current].slice(1).map((label,index)=>({name:'field'+index,label:translate(label)}))
+  const labels = pages[current].slice(1)
+  if (['nodes','operators'].includes(current)) labels.splice(workspace.admin ? 0 : 1,0,'当前连接')
+  const columns = labels.map((label,index)=>({name:'field'+index,label:translate(label)}))
   try {
     const options = current === 'audit' ? {load:loadAudit} :
       {items:await loadItems(current,serial),searchFields:columns.map(column=>column.name)}
@@ -509,6 +569,7 @@ async function refresh() {
     workspace.source = ListDataSource.create({...options,pagesize:25})
     previous.dispose()
     byId('records').state.searchdraft = ''
+    monitorConnections(serial)
   } catch (error) {
     if (serial === generation) byId('status').textContent = error.message
   } finally {
@@ -691,8 +752,10 @@ byId('copy-guide').onclick = async () => {
   await navigator.clipboard.writeText(byId('guide').innerText)
   Toast.show(tr('接入指引已复制','Instructions copied'), {type:'success',buttons:[]})
 }
-window.addEventListener('hashchange', () => {
+window.addEventListener('hashchange', event => {
+  if (event.newURL!==location.href) return
   byId('editor').hide()
+  if (Hash.jumpPage==='audit') restoreAudit()
   if (me) refresh()
 })
 window.addEventListener('load', async ()=>{
@@ -703,6 +766,7 @@ window.addEventListener('load', async ()=>{
       State.nav = State.nav.filter(item=>!['audit','keys'].includes(item.name))
       if (['audit','keys'].includes(Hash.jumpPage)) Hash.jumpPage='nodes'
     }
+    if (Hash.jumpPage==='audit') restoreAudit()
     await refresh()
   } catch(error) { byId('status').textContent = error.message }
 })

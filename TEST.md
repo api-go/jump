@@ -29,3 +29,9 @@ JUMP_TEST_EXPIRY=1 python3 tests/openssh.py
 
 - Linux amd64 双核容器运行 go vet、单元测试、竞态检测和基准测试。BenchmarkDelegatedView 为 107.4 ns/op，BenchmarkTerminalAudit 在 1、100、1000 个终端下分别为 3378、3509、3763 ns/op，均为 608 B/op、29 allocs/op。
 - 浏览器验证 15 条命令各占独立行，切换差异、播放、收起时保持单个会话弹窗，收起后释放播放器。
+
+## v0.0.3 临时注册和连接统计
+
+- 注册脚本在反向转发确认后返回，标准输出仅一行 SSH 命令。转发请求被拒绝时，脚本以非零状态退出，标准输出为空，清理临时密钥和授权行。
+- 使用 JUMP_TEST_EXPIRY=1 验证无人使用自动退出、同一人员两路并发、最后一条会话结束后重新计时、按节点和人员 ID 查询审计及多条临时通道独立清理。
+- Linux amd64 双核容器中，BenchmarkDelegatedView 为 111.3 ns/op，BenchmarkTerminalAudit 在 1、100、1000 个终端下分别为 3539、3560、3894 ns/op，均为 608 B/op、29 allocs/op。

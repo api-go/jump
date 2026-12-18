@@ -132,18 +132,35 @@ func (s *server) matchesNode(cfg *runtimeConfig, alias, fp string) bool {
 }
 
 // Count accepted SSH session channels, including multiplexed exec and SCP.
-func (s *server) trackSession(alias string) func() {
+func (s *server) trackSession(alias, operator string) func() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	n := s.temporary[alias]
-	if n == nil {
-		return func() {}
+	if s.active == nil {
+		s.active = make(map[string]map[string]int)
 	}
-	n.sessions++
-	n.expires = time.Time{}
+	if s.active[alias] == nil {
+		s.active[alias] = make(map[string]int)
+	}
+	s.active[alias][operator]++
+	n := s.temporary[alias]
+	if n != nil {
+		n.sessions++
+		n.expires = time.Time{}
+	}
 	return func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		users := s.active[alias]
+		users[operator]--
+		if users[operator] == 0 {
+			delete(users, operator)
+		}
+		if len(users) == 0 {
+			delete(s.active, alias)
+		}
+		if n == nil {
+			return
+		}
 		n.sessions--
 		if n.sessions == 0 && s.temporary[alias] == n {
 			s.armExpiry(alias)

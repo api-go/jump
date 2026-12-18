@@ -221,7 +221,26 @@ func (s *server) getPolicy(w http.ResponseWriter, req *http.Request) {
 		}
 		temporary[alias] = info
 	}
-	payload, err := cast.ToJSON(map[string]any{"temporary": temporary, "online": online, "policy": view})
+	active := make(map[string]map[string]int)
+	for node, users := range s.active {
+		if _, ok := view.Nodes[node]; !ok && temporary[node] == nil {
+			continue
+		}
+		for user, count := range users {
+			if _, ok := view.Operators[user]; !ok {
+				continue
+			}
+			if active[node] == nil {
+				active[node] = make(map[string]int)
+			}
+			active[node][user] = count
+		}
+	}
+	result := map[string]any{"active": active, "temporary": temporary, "online": online}
+	if req.URL.Query().Get("live") != "1" {
+		result["policy"] = view
+	}
+	payload, err := cast.ToJSON(result)
 	if err != nil {
 		http.Error(w, "policy unavailable", http.StatusInternalServerError)
 		return

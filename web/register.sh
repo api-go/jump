@@ -41,9 +41,7 @@ if [ -n "$group" ]; then
   node_dir=$(mktemp -d "$HOME/.ssh/.jump.XXXXXXXX")
   selector="groupId=$group"
   marker=
-  child=
   cleanup() {
-    if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; fi
     if [ -n "$marker" ] && [ -f "$auth_file" ]; then
       (
         flock -x 9
@@ -124,15 +122,30 @@ if [ -n "$group" ]; then
     printf '%s %s\n' "${auth_entry% jump-managed}" "$marker" >> "$auth_file"
     chmod 600 "$auth_file"
   ) 9>"$HOME/.ssh/.jump-lock"
-  printf '%s\n' "$alias"
-  ssh -F /dev/null -NT -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes \
+  # With -f and ExitOnForwardFailure OpenSSH waits for jump to accept -R
+  # before forking. Keep every descriptor of the background jobs off the pipe.
+  cd "$node_dir"
+  if ! ssh -F /dev/null -fMNT -S ./control -o ConnectTimeout=15 -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes \
     -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null \
     -o "UserKnownHostsFile=$node_dir/known_hosts" -i "$node_dir/registration" \
     -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -p "$ssh_port" \
-    -R "127.0.0.1:$forward_port:127.0.0.1:$sshd_port" "$alias@$host" </dev/null &
-  child=$!
-  wait "$child"
-  child=
+    -R "127.0.0.1:$forward_port:127.0.0.1:$sshd_port" "$alias@$host" </dev/null >ssh.log 2>&1; then
+    cat ssh.log >&2
+    fail 'Reverse SSH forwarding failed.'
+  fi
+  check_master() { ssh -F /dev/null -S ./control -O check "$alias@$host"; }
+  check_master >/dev/null 2>&1 || fail 'Reverse SSH connection closed.'
+  trap '' HUP
+  (
+    trap cleanup EXIT
+    trap 'exit 1' INT TERM
+    while [ -S ./control ]; do
+      sleep 2
+      [ ! -S ./control ] || check_master || break
+    done
+  ) </dev/null >/dev/null 2>&1 &
+  trap - EXIT INT TERM
+  printf 'ssh -p %s %s@%s\n' "$ssh_port" "$alias" "$host"
   exit 0
 fi
 if ! grep -qxF "$auth_entry" "$auth_file" 2>/dev/null; then

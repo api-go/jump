@@ -15,6 +15,9 @@ func (s *server) session(connection *ssh.ServerConn, pending ssh.NewChannel) {
 	alias := connection.Permissions.Extensions["nodeID"]
 	audit := s.audit.With("node", connection.User(), "nodeID", alias, "operatorID", connection.Permissions.Extensions["identity"], "operator", s.config.Load().Operators[connection.Permissions.Extensions["identity"]].Name,
 		"source", connection.RemoteAddr().String(), "key", connection.Permissions.Extensions["key"], "connection", fmt.Sprintf("%x", connection.SessionID()))
+	if connection.Permissions.Extensions["temporary"] == "true" {
+		audit = audit.With("temporary", true)
+	}
 	client, err := s.connect(alias, connection.Permissions.Extensions["identity"], connection.Permissions.Extensions["key"])
 	if err == errUnauthorized {
 		audit.Info("session rejected")
@@ -39,7 +42,7 @@ func (s *server) session(connection *ssh.ServerConn, pending ssh.NewChannel) {
 		return
 	}
 	defer caller.Close()
-	defer s.trackSession(alias)()
+	defer s.trackSession(alias, connection.Permissions.Extensions["identity"])()
 	audit.Info("session opened")
 	defer audit.Info("session closed")
 
