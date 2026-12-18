@@ -3,6 +3,7 @@ package main
 import (
 	"io"
 	"log/slog"
+	"net/http"
 )
 
 type Policy = policy
@@ -19,4 +20,9 @@ func TerminalFixture(w io.Writer) (func([]byte), func([]byte), func()) {
 	a := newShellAudit(slog.New(slog.NewJSONHandler(w, nil)))
 	a.start()
 	return a.observe, a.output, a.finish
+}
+
+func HistoryFixture(path string) http.HandlerFunc {
+	s := newServer(&runtimeConfig{config: config{AuditPath: path}}, nil)
+	return s.history
 }

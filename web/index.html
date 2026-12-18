@@ -90,6 +90,10 @@
               <option value="management" $text="tr('管理日志','Management')"></option>
               <option value="file" $text="tr('文件传输','File transfers')"></option>
             </select>
+            <label id="mergeSessions" class="form-check form-switch mb-0 text-nowrap" data-toolbar-item>
+              <input class="form-check-input" type="checkbox" role="switch" name="merge" value="1" checked>
+              <span $text="tr('合并相近会话','Group nearby sessions')" $title="tr('同一 IP、人员和节点，相邻启动间隔不超过 5 分钟的单命令会话','Single-command sessions from the same IP, operator and node started up to 5 minutes apart')"></span>
+            </label>
             <input name="search" type="search" size="16" class="form-control form-control-sm w-auto" $placeholder="tr('搜索','Search')" $aria-label="tr('搜索','Search')">
             <input data-toolbar-item name="day" type="date" class="form-control form-control-sm w-auto" $aria-label="tr('日期','Date')">
             <input data-toolbar-item name="user" list="audit-users" size="10" class="form-control form-control-sm w-auto" $placeholder="tr('用户','User')" $aria-label="tr('用户','User')">

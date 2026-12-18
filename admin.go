@@ -189,7 +189,24 @@ func policyVersion(data []byte) string {
 }
 
 func (s *server) getPolicy(w http.ResponseWriter, req *http.Request) {
+	q := req.URL.Query()
 	s.mu.Lock()
+	if s.tunnelChanged == nil {
+		s.notifyTunnels()
+	}
+	if q.Get("live") == "1" && q.Get("watch") == s.tunnelVersion {
+		changed := s.tunnelChanged
+		s.mu.Unlock()
+		timeout := make(chan struct{})
+		s.clock.AfterFunc(4*time.Second, func() { close(timeout) })
+		select {
+		case <-req.Context().Done():
+			return
+		case <-changed:
+		case <-timeout:
+		}
+		s.mu.Lock()
+	}
 	defer s.mu.Unlock()
 	cfg := s.config.Load()
 	raw, err := file.ReadBytes(cfg.PolicyPath)
@@ -209,12 +226,10 @@ func (s *server) getPolicy(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	temporary := make(map[string]any, len(s.temporary))
 	for alias, n := range s.temporary {
-		if !scope.permits(n.group) {
+		if !scope.permits(n.group) || !s.temporaryOnline(alias, n) {
 			continue
 		}
-		if s.online[alias] != nil {
-			online[alias] = true
-		}
+		online[alias] = true
 		info := map[string]any{"account": n.Account, "groupId": n.group, "name": n.Name, "sessions": n.sessions}
 		if !n.expires.IsZero() {
 			info["expiresAt"] = n.expires.UTC().Format(time.RFC3339)
@@ -236,6 +251,7 @@ func (s *server) getPolicy(w http.ResponseWriter, req *http.Request) {
 			active[node][user] = count
 		}
 	}
+	w.Header().Set("X-Jump-Tunnels", s.tunnelVersion)
 	result := map[string]any{"active": active, "temporary": temporary, "online": online}
 	if req.URL.Query().Get("live") != "1" {
 		result["policy"] = view

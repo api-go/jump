@@ -106,8 +106,10 @@ host=${origin#https://}
 host=${host%%:*}
 if [ "$ssh_port" = 22 ]; then
   known_host=$host
+  port_option=
 else
   known_host="[$host]:$ssh_port"
+  port_option="-p $ssh_port "
 fi
 printf '%s %s\n' "$known_host" "$jump_host_key" > "$temp/known_hosts"
 mv "$temp/known_hosts" "$node_dir/known_hosts"
@@ -145,7 +147,7 @@ if [ -n "$group" ]; then
     done
   ) </dev/null >/dev/null 2>&1 &
   trap - EXIT INT TERM
-  printf 'ssh -p %s %s@%s\n' "$ssh_port" "$alias" "$host"
+  printf 'ssh %s%s@%s\n' "$port_option" "$alias" "$host"
   exit 0
 fi
 if ! grep -qxF "$auth_entry" "$auth_file" 2>/dev/null; then

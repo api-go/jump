@@ -88,11 +88,21 @@ func (s *server) armExpiry(alias string) {
 	s.clock.AfterFunc(temporaryLifetime, check)
 }
 
+// Call with s.mu held. Readers wait on a shared channel, never under the lock.
+func (s *server) notifyTunnels() {
+	if s.tunnelChanged != nil {
+		close(s.tunnelChanged)
+	}
+	s.tunnelChanged = make(chan struct{})
+	s.tunnelVersion = newID()
+}
+
 func (s *server) dropTemporary(alias, event, actor string) {
 	n := s.temporary[alias]
 	delete(s.temporary, alias)
 	if c := s.online[alias]; c != nil {
 		delete(s.online, alias)
+		s.notifyTunnels()
 		c.Close()
 	}
 	s.audit.Info(event, "node", alias, "group", n.group, "administrator", actor)
@@ -114,19 +124,29 @@ func (s *server) revokeTemporary(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(204)
 }
 
+// Only a confirmed reverse forward can serve operators. Registration
+// authentication happens before the forward exists and checks just the lease.
+func (n *temporaryNode) valid() bool {
+	return n.expires.IsZero() || time.Now().Before(n.expires)
+}
+
+func (s *server) temporaryOnline(alias string, n *temporaryNode) bool {
+	return s.online[alias] != nil && n.valid()
+}
+
 func (s *server) allowed(cfg *runtimeConfig, alias, operator string) bool {
 	if operator == "" {
 		return false
 	}
 	if n := s.temporary[alias]; n != nil {
-		return slices.Contains(cfg.Groups[n.group].Operators, operator)
+		return s.temporaryOnline(alias, n) && slices.Contains(cfg.Groups[n.group].Operators, operator)
 	}
 	return cfg.allowed[alias][operator]
 }
 
 func (s *server) matchesNode(cfg *runtimeConfig, alias, fp string) bool {
 	if n := s.temporary[alias]; n != nil {
-		return n.fingerprint == fp && (n.expires.IsZero() || time.Now().Before(n.expires))
+		return n.fingerprint == fp && n.valid()
 	}
 	return alias != "" && cfg.nodeKeys[fp] == alias
 }

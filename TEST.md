@@ -35,3 +35,12 @@ JUMP_TEST_EXPIRY=1 python3 tests/openssh.py
 - 注册脚本在反向转发确认后返回，标准输出仅一行 SSH 命令。转发请求被拒绝时，脚本以非零状态退出，标准输出为空，清理临时密钥和授权行。
 - 使用 JUMP_TEST_EXPIRY=1 验证无人使用自动退出、同一人员两路并发、最后一条会话结束后重新计时、按节点和人员 ID 查询审计及多条临时通道独立清理。
 - Linux amd64 双核容器中，BenchmarkDelegatedView 为 111.3 ns/op，BenchmarkTerminalAudit 在 1、100、1000 个终端下分别为 3539、3560、3894 ns/op，均为 608 B/op、29 allocs/op。
+
+## v0.0.4 临时通道与会话合并
+
+- 核对端口 22 和 222 的 SSH 命令输出。
+- 断开一条临时反向通道，验证等待中的实时查询返回、完整与实时列表移除、原别名拒绝连接，同机另一条通道仍有效。
+
+- 覆盖相邻五分钟边界、同 IP 不同端口、不同人员和节点隔离、交互终端与回放独立、合并后分页、搜索匹配和多连接正序查询。
+- 浏览器使用模拟数据验证合并开关、连接次数和命令明细。OpenSSH 集成测试检查两次独立 exec 的合并结果与原始命令顺序。
+- Linux amd64 双核容器中，BenchmarkDelegatedView 为 108.4 ns/op，BenchmarkTerminalAudit 在 1、100、1000 个终端下分别为 3481、3724、4076 ns/op，均为 608 B/op、29 allocs/op。

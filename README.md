@@ -179,7 +179,11 @@ curl -fsS -H "Authorization: Bearer $JUMP_API_KEY" "${JUMP_API}register-command?
 
 节点和人员页左侧共用访问组。编辑一个组可同时选择人员与节点。节点的连接时间与 IP 来自主动注册，人员的连接时间和 IP 来自成功建立的目标会话。最近使用时间取会话建立、命令或文件事件的最新值。
 
-节点和人员页每 10 秒刷新连接状态。GET api/policy?live=1 仅返回 online、temporary 和 active。active[节点 ID 或临时别名][人员 ID] 是已接受的会话通道数，包含 SSH、exec、SCP 等，不包含节点反向连接。点击连接数按 nodeID 或 userID 查询会话审计。
+节点和人员页通过长轮询更新连接状态。携带上次响应的 X-Jump-Tunnels 值作为 watch 参数时，实时查询在临时通道变化时返回，最长等待 4 秒。GET api/policy?live=1 仅返回 online、temporary 和 active。active[节点 ID 或临时别名][人员 ID] 是已接受的会话通道数，包含 SSH、exec、SCP 等，不包含节点反向连接。点击连接数按 nodeID 或 userID 查询会话审计。
+
+后台会话列表默认开启「合并相近会话」。同一来源 IP、人员 ID 和节点 ID 的单命令 exec 连接，相邻开始时间间隔不超过 5 分钟时合并展示，每组最多 50 次连接。列表显示最近一次连接的时间。交互终端、带回放的连接、未关闭的会话和非零退出状态单独显示。关闭开关可逐次查看。原始审计记录保持不变。
+
+API 默认逐连接返回。在 `category=session` 下加 `merge=1` 启用合并，指定 event 时不合并。分页总数按合并后的行计算。合并行的 `sessions[连接标识].connections` 包含原始连接标识列表。重复传入 `connection` 参数可按时间正序查询多条连接的详情。
 
 后台默认查询浏览器本地当天。category=session 按 SSH 连接聚合，category=management 列出管理事件，category=file 列出文件操作。传 connection 查询单次登录的完整时间线，按时间正序分页。省略 category 和 connection 的审计列表按时间倒序，每页 25 条。GET api/audit?page=1 返回 total、events 与 lines（JSON 行），可按 user、node、event 精确匹配，并以 from、until 指定毫秒时间戳区间，包含起点、排除终点。省略 page 仍返回近期原始日志。
 
@@ -191,14 +195,14 @@ curl -fsS -H "Authorization: Bearer $JUMP_API_KEY" "${JUMP_API}register-command?
 curl -fsSL https://jump.example.net/register.sh | sh -s -- 'G12345678901'
 ```
 
-反向转发确认成功后脚本立即返回。成功时标准输出仅一行可复制的命令 `ssh -p <端口> <12 位别名>@<域名>`，失败时错误写入标准错误流。域名取自脚本请求，SSH 端口取自 listen 配置，对外端口需与监听端口一致。转发成功不代表操作员有组权限或目标 sshd 可登录。访问仍需个人 SSH 私钥。组内所有成员都能访问该组的每条临时通道。同一机器允许并行多次注册，同一系统账号下的通道共享文件和权限。
+反向转发确认成功后脚本立即返回。成功时标准输出仅一行命令。默认端口 22 输出 `ssh <12 位别名>@<域名>`，其他端口输出 `ssh -p <端口> <12 位别名>@<域名>`。失败时错误写入标准错误流。域名取自脚本请求，SSH 端口取自 listen 配置，对外端口需与监听端口一致。转发成功不代表操作员有组权限或目标 sshd 可登录。访问仍需个人 SSH 私钥。组内所有成员都能访问该组的每条临时通道。同一机器允许并行多次注册，同一系统账号下的通道共享文件和权限。
 
-OpenSSH 在后台运行一次，不使用 systemd，不自动重连。通道关闭后后台清理进程移除本次注册密钥和带独立标记的授权行。断电或强杀可能留下文件。注册后 10 分钟无人使用，或最后一个管理员会话结束满 10 分钟，服务端关闭反向通道并删除内存记录。SSH、执行命令和 SCP 各按会话计数，反向连接和保活不延长时限。关闭开关、删除组或重启 jump 会立即结束临时通道。审计日志保留。
+OpenSSH 在后台运行一次，不使用 systemd，不自动重连。通道关闭后后台清理进程移除本次注册密钥和带独立标记的授权行。断电或强杀可能留下文件。服务端一旦检测到临时反向通道断开，立即移除该登记。最后连接时间和最后使用时间仅供查看。对于仍在线的临时通道，注册后 10 分钟无人使用，或最后一个管理员会话结束满 10 分钟，服务端关闭反向通道并删除内存记录。SSH、执行命令和 SCP 各按会话计数，反向连接和保活不延长时限。关闭开关、删除组或重启 jump 会立即结束临时通道。审计日志保留。
 
 | 接口 | 用法 |
 |---|---|
 | POST api/enroll | 表单 groupId、account、registrationKey、hostKey，省略 alias 和 Authorization。成功返回五行文本，依次为别名、跳板端口、转发端口、跳板主机公钥、目标登录公钥。未开放的组返回 403 |
-| GET api/policy | read 权限。temporary[别名] 包含 account、groupId、sessions 和无人使用时的 expiresAt。临时记录不进入 policy 或授权清单 |
+| GET api/policy | read 权限。temporary[别名] 包含 account、groupId、sessions 和无人使用时的 expiresAt。仅列出反向转发已建立且未到期的临时节点，不进入 policy 或授权清单 |
 | PUT api/policy | write 权限。修改 policy.groups[组ID].allowTemporary，默认 false |
 | DELETE api/temporary/{alias} | write 权限，携带 X-Jump-Request 为 revoke，成功返回 204 |
 

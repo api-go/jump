@@ -17,15 +17,17 @@ import (
 const handshakeTimeout = 10 * time.Second
 
 type server struct {
-	accounts    map[string]webAccount
-	clock       *timer.TimeWheel
-	invitations map[[32]byte]invitation
-	config      atomic.Pointer[runtimeConfig]
-	audit       *slog.Logger
-	mu          sync.Mutex
-	active      map[string]map[string]int
-	temporary   map[string]*temporaryNode
-	online      map[string]*ssh.ServerConn
+	accounts      map[string]webAccount
+	clock         *timer.TimeWheel
+	invitations   map[[32]byte]invitation
+	config        atomic.Pointer[runtimeConfig]
+	audit         *slog.Logger
+	mu            sync.Mutex
+	active        map[string]map[string]int
+	temporary     map[string]*temporaryNode
+	online        map[string]*ssh.ServerConn
+	tunnelVersion string
+	tunnelChanged chan struct{}
 }
 
 type forwardAddress struct {
@@ -171,6 +173,9 @@ func (s *server) register(connection *ssh.ServerConn, requests <-chan *ssh.Reque
 				}
 				if request.WantReply && s.online[alias] == nil && s.matchesNode(cfg, alias, connection.Permissions.Extensions["key"]) && port == address.Port {
 					s.online[alias] = connection
+					if s.temporary[alias] != nil {
+						s.notifyTunnels()
+					}
 					accepted = true
 					s.audit.Info("node online", "nodeID", alias, "node", s.nodeName(alias), "source", connection.RemoteAddr().String())
 				}
@@ -192,8 +197,14 @@ func (s *server) unregister(alias string, connection *ssh.ServerConn) bool {
 		return false
 	}
 	delete(s.online, alias)
-
-	s.audit.Info("node offline", "nodeID", alias, "node", s.nodeName(alias))
+	if n := s.temporary[alias]; n != nil {
+		// One-shot tunnels never reconnect. A stale timer checks node identity.
+		delete(s.temporary, alias)
+		s.notifyTunnels()
+		s.audit.Info("node offline", "nodeID", alias, "node", alias, "group", n.group, "temporary", true)
+	} else {
+		s.audit.Info("node offline", "nodeID", alias, "node", s.nodeName(alias))
+	}
 	return true
 }
 

@@ -36,7 +36,7 @@ const pages = {
   audit: ['近期审计', '时间', '事件', '操作者', '节点', '客户端 IP', '详情'],
   keys: ['API Key', '名称', '标识', '权限']
 }
-let current, revision, policy, lastActivity, liveTimer
+let current, revision, policy, lastActivity, liveTimer, liveRequest, tunnelVersion
 let generation = 0
 const filters = byId('filters')
 const dateText = value => value ? new Date(value).toLocaleString('sv-SE',{dateStyle:'short',timeStyle:'medium'}) : '—'
@@ -138,6 +138,7 @@ function localDay() {
 
 function auditQuery() {
   const query = Object.fromEntries(new FormData(filters))
+  if (query.category!=='session') delete query.merge
   const target = Hash.jumpAudit
   if (['node','user'].includes(target?.field) && query[target.field]===target.label) {
     query[target.field+'ID'] = target.id
@@ -260,8 +261,10 @@ async function loadAudit({page,pagesize},signal) {
   const rows = result.lines.map((line,index) => {
     const event = JSON.parse(line)
     const summary = result.sessions?.[event.connection]
+    if (summary?.connections?.length>1) event.connections = summary.connections
+    const count = event.connections?.length
     const description = query.get('category')==='session'
-      ? commandCount(summary?.commands || 0,summary?.unresolved || 0)
+      ? [count && tr(count+' 次连接',count+' connections'),commandCount(summary?.commands || 0,summary?.unresolved || 0)].filter(Boolean).join(' · ')
       : event.path || event.name || event.account || event.outcome || event.scope || event.method
     const label = summary && !['session rejected','target connection failed'].includes(event.msg)
       ? tr('SSH 会话','SSH session') : eventLabel(event.msg)
@@ -384,8 +387,8 @@ function commandList(box,heading,entries,media) {
     const time = document.createElement('time')
     time.className = 'text-white-50 small text-nowrap'
     time.dateTime = item.time
-    time.title = dateText(item.time)
-    time.textContent = time.title.slice(-8)
+    time.textContent = dateText(item.time).slice(-8)
+    time.title = [dateText(item.time),item.source,item.connection].filter(Boolean).join(' · ')
     const body = document.createElement('div')
     body.className = 'text-break'
     const code = document.createElement('code')
@@ -415,7 +418,9 @@ async function showAudit(event,page=1) {
     byId('fields').append(auditFields(event))
     return
   }
-  const title = tr('会话详情','Session details')+' · '+dateText(event.time)
+  const count = event.connections?.length
+  const title = count ? tr(count+' 次连接',count+' connections')+' · '+tr('最近一次 ','Latest ')+dateText(event.time)
+    : tr('会话详情','Session details')+' · '+dateText(event.time)
   clearSession()
   const dialog = byId('sessionDialog')
   dialog.state.title = title
@@ -424,14 +429,16 @@ async function showAudit(event,page=1) {
   const box = document.createElement('div')
   fields.append(box)
   try {
-    const params = new URLSearchParams({connection:event.connection,page,pagesize:100})
+    const pagesize = count ? 500 : 100
+    const params = new URLSearchParams({page,pagesize})
+    for (const id of event.connections || [event.connection]) params.append('connection',id)
     const result = await (await request('audit?'+params)).json()
     if (!box.isConnected) return
     const entries = result.lines.map(line=>JSON.parse(line))
     const commands = entries.filter(entry=>entry.command)
     const heading = document.createElement('h6')
     const missing = entries.filter(entry=>entry.msg==='terminal input could not be reconstructed')
-    heading.textContent = [result.total>100 && tr('本页','This page'),commandCount(commands.length,missing.length)].filter(Boolean).join(' · ')
+    heading.textContent = [result.total>pagesize && tr('本页','This page'),commandCount(commands.length,missing.length)].filter(Boolean).join(' · ')
     commandList(box,heading,entries,result.media || [])
     if (missing.length) {
       const note = document.createElement('p')
@@ -452,7 +459,7 @@ async function showAudit(event,page=1) {
       box.append(detail)
     }
     for (const [label,number] of [[tr('上一页','Previous'),page-1],[tr('下一页','Next'),page+1]]) {
-      if (number<1 || number>Math.ceil(result.total/100)) continue
+      if (number<1 || number>Math.ceil(result.total/pagesize)) continue
       const button = document.createElement('button')
       button.type = 'button'
       button.className = 'btn btn-link'
@@ -476,7 +483,8 @@ async function loadItems(section, serial) {
   if (serial !== generation) return []
   revision = response.headers.get('ETag')
   policy = snapshot.policy
-  temporary = snapshot.temporary || {}
+  tunnelVersion = response.headers.get('X-Jump-Tunnels')
+  temporary = onlineTunnels(snapshot)
   for (const name of ['nodes','operators','groups']) policy[name] ??= {}
   workspace.group = Object.hasOwn(policy.groups,Hash.jumpGroup) ? Hash.jumpGroup : null
   if (Hash.jumpGroup && !workspace.group) Hash.jumpGroup = ''
@@ -527,32 +535,64 @@ function connectionRows(section,snapshot,activity) {
   return rows
 }
 
-function monitorConnections(serial) {
-  if (serial!==generation || !['nodes','operators'].includes(current)) return
-  liveTimer = setTimeout(async ()=>{
-    try {
-      if (document.hidden || byId('editor').classList.contains('show')) return
-      const response = await request('policy?live=1')
-      const snapshot = await response.json()
-      if (serial!==generation || byId('editor').classList.contains('show')) return
-      if (response.headers.get('ETag')!==revision) return refresh()
-      temporary = snapshot.temporary || {}
-      await workspace.source.setItems(connectionRows(current,snapshot,lastActivity))
-      byId('status').textContent = ''
-    } catch(error) {
-      if (serial===generation) byId('status').textContent = error.message
-    } finally { monitorConnections(serial) }
-  },10000)
+function onlineTunnels(snapshot) {
+  return Object.fromEntries(Object.entries(snapshot.temporary || {}).filter(([id])=>snapshot.online?.[id]))
 }
 
-async function refresh() {
+function monitorConnections(serial,delay=100) {
+  if (serial!==generation || document.hidden || !['nodes','operators'].includes(current)) return
+  liveTimer = setTimeout(async ()=>{
+    const controller = liveRequest = new AbortController()
+    let next = 10000
+    try {
+      const watch = tunnelVersion ? '&watch='+encodeURIComponent(tunnelVersion) : ''
+      const response = await request('policy?live=1'+watch,{signal:controller.signal})
+      const snapshot = await response.json()
+      if (serial!==generation || controller.signal.aborted) return
+      if (response.headers.get('ETag')!==revision && !byId('editor').classList.contains('show')) return refresh()
+      const version = response.headers.get('X-Jump-Tunnels')
+      const changed = version!==tunnelVersion
+      tunnelVersion = version
+      temporary = onlineTunnels(snapshot)
+      await workspace.source.setItems(connectionRows(current,snapshot,lastActivity))
+      if (version) next = 150
+      if (changed && Object.keys(temporary).length) {
+        const activity = await (await request('activity',{signal:controller.signal})).json()
+        if (serial!==generation || controller.signal.aborted) return
+        lastActivity = activity
+        await workspace.source.setItems(connectionRows(current,snapshot,activity))
+      }
+      byId('status').textContent = ''
+    } catch(error) {
+      if (serial===generation && !controller.signal.aborted) byId('status').textContent = error.message
+    } finally {
+      if (!controller.signal.aborted) monitorConnections(serial,next)
+    }
+  },delay)
+}
+
+function stopMonitor() {
   clearTimeout(liveTimer)
+  liveRequest?.abort()
+}
+
+document.addEventListener('visibilitychange',()=>{
+  stopMonitor()
+  if (!document.hidden && !workspace.busy && lastActivity) {
+    tunnelVersion = null
+    monitorConnections(generation,0)
+  }
+})
+
+async function refresh() {
+  stopMonitor()
   const serial = ++generation
   current = ['accounts','operators','audit','keys'].includes(Hash.jumpPage) ? Hash.jumpPage : 'nodes'
   workspace.busy = true
   if (current === 'nodes') workspace.command = ''
   byId('status').textContent = ''
   filters.hidden = current !== 'audit'
+  byId('mergeSessions').hidden = filters.elements.category.value!=='session'
   if (current === 'audit' && !filters.elements.day.value) filters.elements.day.value = localDay()
   byId('guide').hidden = current !== 'keys'
   const labels = pages[current].slice(1)

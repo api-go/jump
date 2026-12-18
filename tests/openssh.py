@@ -1,6 +1,7 @@
 """End-to-end check using disposable OpenSSH keys and loopback listeners."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 import socket
@@ -329,7 +330,28 @@ def integration(directory):
         assert failed.returncode and not failed.stdout
         assert not list((home / ".ssh").glob(".jump.*"))
         assert "jump-temp-" not in (home / ".ssh/authorized_keys").read_text()
+        assert not snapshot()["temporary"]  # enrolled but forwarding was refused
         first = temporary()
+        first_socket = next((home / ".ssh").glob(".jump.*/control"))
+        lost = temporary()
+        lost_socket = next(path for path in (home / ".ssh").glob(".jump.*/control") if path!=first_socket)
+        with admin("/api/policy") as response:
+            version=response.headers["X-Jump-Tunnels"]
+        def watch():
+            with admin("/api/policy?live=1&watch="+version) as response:
+                assert response.headers["X-Jump-Tunnels"]!=version
+                assert lost not in json.load(response)["temporary"]
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            pending=worker.submit(watch)
+            subprocess.run(["ssh","-F","/dev/null","-S","./control","-O","exit","127.0.0.1"],
+                           cwd=lost_socket.parent,check=True,timeout=5)
+            pending.result(timeout=2)
+        until(lambda: lost not in snapshot()["online"])
+        for route in ("/api/policy","/api/policy?live=1"):
+            with admin(route) as response:
+                state=json.load(response)
+                assert lost not in state["temporary"] and first in state["temporary"]
+        assert subprocess.run(ssh("ssh","denied",lost+"@127.0.0.1","true"), timeout=5).returncode==255
         second = temporary()
         state = snapshot()
         assert first != second and first not in state["policy"]["nodes"]
@@ -433,6 +455,18 @@ def integration(directory):
         assert any(entry.get("command") == "printf fixture" for entry in audit)
         assert any(entry.get("command") == "echo interactive-fixture; exit" for entry in audit)
         assert any(entry.get("msg") == "policy changed" for entry in audit)
+        for suffix in ("one","two"):
+            output=subprocess.check_output(ssh("ssh","denied","new-host@127.0.0.1","printf batch-"+suffix),timeout=5)
+            assert output.decode()=="batch-"+suffix
+        def merged():
+            with admin("/api/audit?page=1&category=session&merge=1&search=batch-") as response:
+                result=json.load(response)
+                return result if result["total"]==1 and len(next(iter(result["sessions"].values())).get("connections",[]))==2 else None
+        until(merged)
+        ids=next(iter(merged()["sessions"].values()))["connections"]
+        with admin("/api/audit?page=1&"+urllib.parse.urlencode({"connection":ids},doseq=True)) as response:
+            events=[json.loads(line) for line in json.load(response)["lines"]]
+            assert [e["command"] for e in events if e.get("command")]==["printf batch-one","printf batch-two"]
         def call(auth,path,method="GET",body=None,status=200,etag=None):
             headers={"Authorization":auth,"Content-Type":"application/json","X-Jump-Request":"accounts"}
             if etag:

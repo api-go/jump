@@ -14,6 +14,25 @@ import (
 	"github.com/api-go/file"
 )
 
+// Keep a merged detail request within typical HTTP request-line limits.
+const maxMergedConnections = 50
+
+type sessionOrigin struct {
+	ip, operator, node string
+}
+
+type execCandidate struct {
+	origin                  sessionOrigin
+	opened                  time.Time
+	opens, requests, closes int
+	excluded                bool
+}
+
+func (c *execCandidate) eligible() bool {
+	return !c.excluded && c.opens == 1 && c.requests == 1 && c.closes == 1 &&
+		c.origin.ip != "" && c.origin.operator != "" && c.origin.node != ""
+}
+
 type activity struct {
 	Connected string
 	IP        string
@@ -69,13 +88,26 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) {
 		offset int64
 		length int
 	}
-	category, connection := q.Get("category"), q.Get("connection")
-	grouped := category == "session" && connection == ""
+	category := q.Get("category")
+	connections := make(map[string]bool)
+	for _, id := range q["connection"] {
+		if id != "" {
+			connections[id] = true
+		}
+	}
+	if len(connections) > maxMergedConnections {
+		http.Error(w, "too many connections", 400)
+		return
+	}
+	grouped := category == "session" && len(connections) == 0
+	merge := grouped && q.Get("merge") == "1" && q.Get("event") == ""
+	candidates := make(map[string]*execCandidate)
 	type login struct {
 		first   position
 		count   int
 		unknown int
 		matched bool
+		members []string
 	}
 	logins := map[string]*login{}
 	users, aliases := map[string]bool{}, map[string]bool{}
@@ -92,7 +124,10 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil {
 			return
 		}
-		var event struct{ Time, Msg, Operator, Administrator, KeyID, NodeID, OperatorID, Node, Source, Connection, Command string }
+		var event struct {
+			Time, Msg, Operator, Administrator, KeyID, NodeID, OperatorID, Node, Source, Connection, Command string
+			Status                                                                                           int
+		}
 		if cast.UnmarshalJSON(scan.Bytes(), &event) != nil {
 			continue
 		}
@@ -134,21 +169,53 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) {
 			nodes[event.Node] = node
 			continue
 		}
-		if connection != "" && event.Connection != connection {
+		if len(connections) > 0 && !connections[event.Connection] {
 			continue
 		}
-		if connection != "" && (event.Msg == "terminal program started" || event.Msg == "terminal replay saved" || event.Msg == "editor diff saved") {
+		if len(connections) > 0 && (event.Msg == "terminal program started" || event.Msg == "terminal replay saved" || event.Msg == "editor diff saved") {
 			var info map[string]any
 			if cast.UnmarshalJSON(scan.Bytes(), &info) == nil {
 				media = append(media, info)
 			}
 		}
+		// Only allocate merge state for the requested period. A channel with
+		// activity outside the period or in another category stays separate.
 		if category != "" && auditCategory(event.Msg) != category {
+			if c := candidates[event.Connection]; c != nil {
+				c.excluded = true
+			}
 			continue
 		}
 		timestamp, err := time.Parse(time.RFC3339Nano, event.Time)
 		if err != nil || timestamp.UnixMilli() < from || until > 0 && timestamp.UnixMilli() >= until {
+			if c := candidates[event.Connection]; c != nil {
+				c.excluded = true
+			}
 			continue
+		}
+		if merge && event.Connection != "" {
+			c := candidates[event.Connection]
+			if c == nil {
+				c = &execCandidate{excluded: event.Msg != "session opened"}
+				candidates[event.Connection] = c
+			}
+			switch event.Msg {
+			case "session opened":
+				c.opens++
+				ip, _, _ := net.SplitHostPort(event.Source)
+				c.origin = sessionOrigin{ip, event.OperatorID, event.NodeID}
+				c.opened = timestamp
+			case "command requested":
+				c.requests++
+			case "session closed":
+				c.closes++
+			case "session exit":
+				if event.Status != 0 {
+					c.excluded = true
+				}
+			default:
+				c.excluded = true
+			}
 		}
 		events[event.Msg] = true
 		user := event.Operator
@@ -207,20 +274,60 @@ func (s *server) history(w http.ResponseWriter, r *http.Request) {
 		w.Write(payload)
 		return
 	}
+	if merge {
+		// Traverse newest first so a batch retains its latest start time.
+		type batch struct {
+			head   *login
+			oldest time.Time
+		}
+		recent := map[sessionOrigin]batch{}
+		for i := len(loginKeys) - 1; i >= 0; i-- {
+			id := loginKeys[i]
+			c := candidates[id]
+			item := logins[id]
+			if c == nil || !c.eligible() || item.count != 1 || c.opened.IsZero() {
+				continue
+			}
+			b := recent[c.origin]
+			gap := b.oldest.Sub(c.opened)
+			if b.head == nil || gap < 0 || gap > 5*time.Minute || len(b.head.members) >= maxMergedConnections {
+				b.head = item
+			} else {
+				item.matched = false
+				b.head.count++
+			}
+			b.head.members = append(b.head.members, id)
+			b.oldest = c.opened
+			recent[c.origin] = b
+		}
+		n := 0
+		for i, id := range loginKeys {
+			if id != "" && !logins[id].matched {
+				continue
+			}
+			records[n], loginKeys[n] = records[i], id
+			n++
+		}
+		records = records[:n]
+	}
 	end := len(records) - min(page-1, len(records)/size+1)*size
 	end = max(0, end)
 	result := make([]string, 0, size)
 	summaries := map[string]any{}
 	for i := end - 1; i >= max(0, end-size); i-- {
 		index := i
-		if connection != "" {
+		if len(connections) > 0 {
 			index = len(records) - 1 - i
 		}
 		entry := records[index]
 		if grouped {
 			key := loginKeys[index]
 			if item := logins[key]; item != nil {
-				summaries[key] = map[string]any{"commands": item.count, "unresolved": item.unknown}
+				summary := map[string]any{"commands": item.count, "unresolved": item.unknown}
+				if len(item.members) > 1 {
+					summary["connections"] = item.members
+				}
+				summaries[key] = summary
 			}
 		}
 		data := make([]byte, entry.length)
